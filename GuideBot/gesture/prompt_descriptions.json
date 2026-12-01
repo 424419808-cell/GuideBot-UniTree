@@ -96,6 +96,14 @@
     "R_Single_Arm_Beat": {
       "description": "右臂作一次短促下压，左臂相对稳定。两帧轨迹：关键帧0为下压前的姿态，关键帧1为下压后的姿态，结束于下压位置。",
       "sha256": "33d61df6c3906c8bbb2fde14efec82b3fca7f14765dd3d3614e8778a470f823d"
+    },
+    "L_Center_Rest": {
+      "description": "左肘微曲、左前臂停于腹部前方中轴线上，右臂自然下垂。",
+      "sha256": "c041cbc7ab789bd9806a4faebff0ac691686ebdfb293c5b8436d82c93a75c387"
+    },
+    "B_Point_Retract_Fold": {
+      "description": "双肩pitch由前伸约45°收至约10°、双肘由伸直屈至约60°，双臂由前指位收回至胸前折叠位。描摹“收回/内敛”状态。",
+      "sha256": "f165c2ade789aaaeaac6e2c5e3b7a2ad5a31c77b18a4bf834dd539a5704da352"
     }
   }
 }

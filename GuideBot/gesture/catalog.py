@@ -270,7 +270,7 @@ class Catalog:
 def make_input(response_id, text, targets=(), existing=(), eligible=None, complete=False,
                interaction_context=None):
     units = units_for(text)
-    return dict(response_id=response_id, units=units,
+    return dict(response_id=response_id, text=text, units=units,
                 eligible_anchor_ids=list(range(len(units))) if eligible is None else list(eligible),
                 targets=list(targets), existing_actions=list(existing), response_complete=complete,
                 interaction_context=interaction_context or {'stage': 'unspecified', 'history': []})
@@ -311,6 +311,11 @@ def messages(catalog, payload, examples_path=EXAMPLES, *, prompt_variant=None):
         prompt_file = 'prompt_preplan.md' if payload.get('planning_mode') == 'whole_text_preplan' else 'prompt_stream.md'
         system = (DIRECTORY/prompt_file).read_text(encoding='utf-8').replace(
             '{{REGISTRY}}', json.dumps(document, ensure_ascii=False, indent=2))
-        return [dict(role='system', content=system),
-                dict(role='user', content=json.dumps(payload, ensure_ascii=False))]
+        if payload.get('input_format')=='compact_v1':
+            from .compact import schema,model_view
+            system += schema(catalog)
+            user=json.dumps(model_view(payload,catalog),ensure_ascii=False,separators=(',',':'))
+        else:
+            user=json.dumps(payload,ensure_ascii=False)
+        return [dict(role='system', content=system),dict(role='user', content=user)]
     raise ValueError('Only semantic_keyframes planning is supported; fixed_deadline planning has been removed')

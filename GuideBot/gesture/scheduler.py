@@ -91,15 +91,23 @@ class Scheduler:
         reply = self.reply(rid)
         if reply is None:
             return
-        # Timing or duration variation must not duplicate the same expression.
-        if any(j.plan.action == plan.action and j.plan.arrival_unit == plan.arrival_unit
-               for j in reply.jobs if j.status != 'cancelled'):
+        semantic = 'keyframes' in plan.parameters
+        if any((j.plan.arrival_unit == plan.arrival_unit and
+                ((semantic and j.status in {'committed', 'completed'} and 'keyframes' in j.plan.parameters)
+                 or (j.plan.action == plan.action and
+                     (not semantic or j.plan == plan))))
+               for j in reply.jobs if j.status not in {'cancelled', 'skipped'}):
             self.event('gesture.duplicate', rid, action=plan.action, arrival_unit=plan.arrival_unit)
             return
         job = Job(f'{rid}:{len(reply.jobs)}', plan, tuple(source_units[:plan.arrival_unit+1]), request_id)
         if not self.matches(job, reply):
             self.event('gesture.rejected', rid, reason='stale_text', action=plan.action)
             return
+        if semantic and sum(j.status in {'waiting','scheduled'} for j in reply.jobs) >= 24:
+            self.event('gesture.rejected',rid,reason='candidate_pool_full',action=plan.action)
+            return
+        # Alternatives stay in the pool. Selection is atomic; no old plan is
+        # cancelled merely because a later request proposes another action.
         reply.jobs.append(job)
         self.event('gesture.planned', rid, job_id=job.id, request_id=request_id, **plan.as_dict())
 
@@ -278,12 +286,12 @@ class Scheduler:
                 return
 
     def _tick_semantic(self, now):
-        from .timing import compile_intent
+        from .timing import compile_intent, fit_remaining_window
+        from .selection import select
         for rid, reply in self.replies.items():
             if reply.playback_origin is None:
                 continue
-            committed_end = max((j.timing['deadline_s'] for j in reply.jobs
-                if j.status in {'committed', 'completed'} and isinstance(j.timing, dict)), default=0.)
+            locked = [j.timing for j in reply.jobs if j.status in {'committed','completed'} and isinstance(j.timing,dict)]
             candidates = []
             for job in reply.jobs:
                 if 'keyframes' not in job.plan.parameters or job.status not in {'waiting', 'scheduled'}:
@@ -299,30 +307,47 @@ class Scheduler:
                     job.reason = str(error)
                     self.event('gesture.skipped', rid, job_id=job.id, reason=job.reason)
                     continue
+                # Late starts may use remaining slack, never a later end window.
+                elapsed = now-reply.playback_origin
+                if elapsed > timing['start_s'] + .05:
+                    try:
+                        timing = fit_remaining_window(self.catalog.assets[job.plan.action],
+                                                      timing, elapsed+.1)
+                    except ValueError as error:
+                        job.status, job.reason = 'skipped', ('candidate_window_expired' if job.reason=='candidate_window_conflict' else str(error))
+                        self.event('gesture.skipped', rid, job_id=job.id, reason=job.reason)
+                        continue
                 candidates.append((timing['start_s'], job, timing))
+            selected=select([(j,t) for _,j,t in candidates],locked,self.catalog,now-reply.playback_origin)
             for start, job, timing in sorted(candidates, key=lambda row: row[0]):
-                # Resolve conflicts before submission; never cancel a running action.
-                if start < committed_end:
-                    job.status = 'skipped'
-                    job.reason = 'semantic_window_conflict'
-                    self.event('gesture.skipped', rid, job_id=job.id, reason=job.reason)
+                if job.id not in selected:
+                    if job.reason != 'candidate_window_conflict' or job.status=='scheduled':
+                        self.event('gesture.deferred',rid,job_id=job.id,reason='candidate_window_conflict')
+                    job.status,job.reason='waiting','candidate_window_conflict'
+                    job.timing=timing
                     continue
-                if job.timing != timing:
+                if job.status!='scheduled' or job.timing != timing:
                     job.timing = timing
                     self.event('gesture.scheduled', rid, job_id=job.id, **timing)
                 job.status = 'scheduled'
-                committed_end = timing['deadline_s']
                 wall = reply.playback_origin + start
                 # Submit ahead of the target; the host executor waits until wall.
                 # This is transport lead, not extra motion/keyword time.
                 if now < wall-.25:
                     continue
-                if now-wall > .05 or (self.active and now < self.active['busy_until']):
+                if self.active and now < self.active['busy_until']:
+                    job.status='waiting'
+                    if job.reason!='executor_busy':
+                        self.event('gesture.deferred',rid,job_id=job.id,reason='executor_busy')
+                    job.reason='executor_busy'
+                    continue
+                if now-wall > .05:
                     job.status = 'skipped'
                     job.reason = 'semantic_plan_late_or_busy'
                     self.event('gesture.skipped', rid, job_id=job.id,
                                reason=job.reason, lateness_s=now-wall)
                     continue
+                job.reason=''
                 job.status = 'committed'
                 end = reply.playback_origin+timing['deadline_s']
                 self.active = dict(rid=rid, job=job, end=None, busy_until=end, deadline=True)

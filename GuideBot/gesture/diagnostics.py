@@ -13,7 +13,7 @@ class DialogueSummary:
         if not rid or rid == '__scheduler__':
             return
         row = self.responses.setdefault(rid, dict(response_id=rid, text='', planner_requests=[],
-            candidates=[], dispatched=[], scheduled=[], skipped=[], cancelled=[],
+            candidates=[], dispatched=[], scheduled=[], deferred=[], candidate_states={}, skipped=[], cancelled=[],
             completed=[], alignment=dict(updates=0, anchor_count=0), errors=[]))
         kind = event['kind']
         if kind == 'gesture.text':
@@ -26,7 +26,7 @@ class DialogueSummary:
             row['planner_requests'].append(event)
         else:
             field = {'gesture.planned':'candidates', 'gesture.command':'dispatched',
-                'gesture.scheduled':'scheduled', 'gesture.revised':'scheduled',
+                'gesture.scheduled':'scheduled', 'gesture.revised':'scheduled', 'gesture.deferred':'deferred',
                 'gesture.skipped':'skipped', 'gesture.rejected':'skipped',
                 'gesture.alignment_rejected':'errors', 'gesture.cancelled':'cancelled',
                 'gesture.completed':'completed'}.get(kind)
@@ -34,6 +34,12 @@ class DialogueSummary:
                 row[field].append(event)
             if event.get('execution_error'):
                 row['errors'].append(event)
+        status={'gesture.planned':'waiting','gesture.scheduled':'scheduled',
+                'gesture.deferred':'waiting','gesture.command':'committed',
+                'gesture.completed':'completed','gesture.skipped':'skipped',
+                'gesture.cancelled':'cancelled'}.get(kind)
+        if status and event.get('job_id'):
+            row['candidate_states'][event['job_id']]=status
         row['updated_monotonic'] = event['monotonic']
         document = dict(note='Live snapshots. Dispatched means command submitted, not physical success. Alignment is estimated; inspect audio/video for actual synchrony.', responses=list(self.responses.values()))
         temporary = self.path.with_suffix('.tmp')

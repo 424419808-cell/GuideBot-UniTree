@@ -29,14 +29,23 @@ def text_units(text):
 
 class MonotonicBackend:
     def __init__(self, model_path=MODEL_PATH, threads=2, reuse_predictor=False, quantized=False,
-                 count_offset=-1):
+                 count_offset=-1, device="cpu"):
         import torch
         from funasr import AutoModel
         if not (Path(model_path) / "model.pt").is_file():
             raise FileNotFoundError(f"Timestamp model not installed: {model_path}")
         torch.set_num_threads(threads)
         self.torch = torch
-        self.model = AutoModel(model=str(model_path), device="cpu", ncpu=threads,
+        if device == 'auto':
+            device = 'cuda:0' if torch.cuda.is_available() else 'cpu'
+        if device not in {'cpu', 'cuda', 'cuda:0'}:
+            raise ValueError('Unsupported timestamp device')
+        if device.startswith('cuda') and not torch.cuda.is_available():
+            raise RuntimeError('CUDA timestamps requested but CUDA is unavailable')
+        if quantized and device != 'cpu':
+            raise ValueError('Dynamic timestamp quantization requires CPU')
+        self.device = device
+        self.model = AutoModel(model=str(model_path), device=device, ncpu=threads,
                                disable_update=True, disable_pbar=True)
         self.reuse_predictor = reuse_predictor
         self.count_offset = count_offset
@@ -45,6 +54,33 @@ class MonotonicBackend:
         if quantized:
             self.model.model = torch.ao.quantization.quantize_dynamic(
                 self.model.model, {torch.nn.Linear, torch.nn.LSTM}, dtype=torch.qint8, inplace=False)
+
+    def warmup(self):
+        """Pay lazy CUDA initialization before ready, never on visitor audio.
+
+        Weight loading does not exercise the timestamp predictor's conv/LSTM.
+        A short streaming call warms count estimation; final=True additionally
+        exercises decoding even if the synthetic signal predicts zero tokens.
+        No response state or timestamp event is created from this signal.
+        """
+        if not self.device.startswith('cuda'):
+            return dict(device=str(self.device), seconds=0., calls=0)
+        import numpy as np
+        started = time.monotonic()
+        samples = np.arange(round(.64 * RATE), dtype=np.float32)
+        pcm = (1200 * np.sin(samples * (2 * np.pi * 220 / RATE))).astype('<i2').tobytes()
+        labels = text_units('欢迎来到机器人展厅')
+        # Frontend dithering uses the global RNG. Do not perturb visitor output.
+        index = int(self.device.split(':')[1]) if ':' in self.device else self.torch.cuda.current_device()
+        with self.torch.random.fork_rng(devices=[index]):
+            self.torch.manual_seed(1729)
+            self.align(pcm, labels, final=False)
+            self.align(pcm, labels, final=True)
+            self.torch.cuda.synchronize(self.device)
+        self.last_profile = {}
+        result = dict(device=str(self.device), seconds=time.monotonic()-started, calls=2)
+        print('Timestamp CUDA warmup: '+str(result), flush=True)
+        return result
 
     def align(self, pcm, labels, final=False):
         started, cpu_started = time.monotonic(), time.process_time()
@@ -60,7 +96,10 @@ class MonotonicBackend:
             self.last_profile['frontend_seconds'] = time.monotonic() - stage
             self.last_profile['feature_frames'] = int(lengths.reshape(-1)[0].item())
             stage = time.monotonic()
+            features, lengths = features.to(self.device), lengths.to(self.device)
             encoded, encoded_lengths = self.model.model.encode(features, lengths)
+            if self.device.startswith('cuda'):
+                self.torch.cuda.synchronize()
             self.last_profile['encoder_seconds'] = time.monotonic() - stage
             stage = time.monotonic()
             if final:
@@ -90,8 +129,8 @@ class MonotonicBackend:
                 _, _, alphas, peaks = self.model.model.calc_predictor_timestamp(encoded, encoded_lengths, token_num=target)
             self.last_profile['boundary_predictor_seconds'] = time.monotonic() - stage
             stage = time.monotonic()
-            _, spans = ts_prediction_lfr6_standard(alphas[0, :encoded_lengths[0] * 3],
-                                                   peaks[0, :encoded_lengths[0] * 3],
+            _, spans = ts_prediction_lfr6_standard(alphas[0, :encoded_lengths[0] * 3].cpu(),
+                                                   peaks[0, :encoded_lengths[0] * 3].cpu(),
                                                    [u["text"] for u in labels[:count]])
             self.last_profile['timestamp_decode_seconds'] = time.monotonic() - stage
         stage = time.monotonic()
@@ -119,6 +158,15 @@ class ResponseAlignment:
     resync_every: float = 10.
     final_repair: bool = True
     cursor_from_starts: bool = False
+    punctuation_window: bool = False
+    punctuation_cursor: int = field(default=0, init=False)
+    punctuation_start: float = field(default=0., init=False)
+    hybrid_window: bool = False
+    overlap: float = .3
+    stable_index: int = -1
+    window_cursor: int = 0
+    window_begin: float = 0.
+    stable_observations: dict = field(default_factory=dict)
     data: bytearray = field(default_factory=bytearray)
     text: str = ""
     done: bool = False
@@ -154,6 +202,12 @@ class ResponseAlignment:
             self.last_samples = 0
             self.last_resync = 0.
             self.force_resync = False
+            self.stable_index, self.window_cursor, self.window_begin = -1, 0, 0.
+        elif common <= self.stable_index:
+            self.stable_index, self.window_cursor, self.window_begin = -1, 0, 0.
+        if common < self.punctuation_cursor:
+            self.punctuation_cursor, self.punctuation_start = 0, 0.
+        self.stable_observations = {i:n for i,n in self.stable_observations.items() if i < common}
         self.text = text
         self.text_pending = True
 
@@ -201,8 +255,8 @@ class ResponseAlignment:
         result['profile'] = dict(self.last_profile)
         return result
 
-    def _update(self, backend):
-        if self.done and not self.final_repair:
+    def _update(self, backend, retry_begin=None):
+        if self.done and not self.final_repair and not self.hybrid_window and not self.punctuation_window:
             # Close with one ordinary window, retaining its provisional nature.
             self.done = False
             try:
@@ -225,7 +279,78 @@ class ResponseAlignment:
         resync_reason = "order_conflict" if self.force_resync else "periodic"
         resync = (not self.done and self.resync_every > 0 and
                   (self.force_resync or available - self.last_resync >= self.resync_every))
-        if not self.done and not resync:
+        window_rule = 'legacy'
+        if self.punctuation_window:
+            window_rule = 'punctuation'
+            for i, unit in enumerate(labels):
+                if i+1 <= self.punctuation_cursor or i not in self.latest:
+                    continue
+                stop = unit['text_offset']+len(unit['text'])
+                gap_end = labels[i+1]['text_offset'] if i+1 < len(labels) else len(self.text)
+                gap = self.text[stop:gap_end]
+                if (gap == '.' and unit['text'].isdigit() and i+1 < len(labels)
+                        and labels[i+1]['text'].isdigit()):
+                    continue
+                row = self.latest[i]
+                if (any(c in '，。！？；：、,.!?;:' for c in gap)
+                        and self.punctuation_start <= row['end'] <= available-self.tail):
+                    self.punctuation_cursor, self.punctuation_start = i+1, row['end']
+            begin, cursor = self.punctuation_start, self.punctuation_cursor
+            if cursor >= len(labels):
+                self.last_samples = len(self.data)//2
+                return dict(kind='alignment.final' if self.done else 'alignment.update',
+                    response_id=self.response_id, version=self.version, text=self.text,
+                    provisional=True, full_repair=False, scope='final_window' if self.done else 'punctuation_wait',
+                    audio_seconds=available, window_start=begin, window_seconds=available-begin,
+                    total_units=len(labels), timestamps=sorted(self.latest.values(), key=lambda r:r['index']),
+                    changes=[], added_indices=[], removed_indices=[], ordered=True,
+                    compute_seconds=time.monotonic()-started,
+                    start_update=self.update_starts([], available, False, started))
+        elif self.hybrid_window and retry_begin is not None:
+            begin, cursor = retry_begin
+            window_rule = 'boundary_retry'
+        elif self.hybrid_window:
+            # Freeze only old, complete intervals; preserve overlapping context.
+            stable = [r for r in self.latest.values()
+                      if r['end'] <= available-self.tail-self.overlap
+                      and self.stable_observations.get(r['index'],0) >= 2]
+            boundaries = []
+            for row in stable:
+                i = row['index']
+                stop = labels[i+1]['text_offset'] if i+1 < len(labels) else len(self.text)
+                first = row['text_offset']+len(row['text'])
+                for pos in range(first, stop):
+                    char = self.text[pos]
+                    if char not in '，。！？；：,.!?:;\n':
+                        continue
+                    if char == '.' and pos and self.text[pos-1].isalnum():
+                        if pos+1 == len(self.text) and not self.done:
+                            continue
+                        if pos+1 < len(self.text) and self.text[pos+1].isalnum():
+                            continue
+                    boundaries.append(row)
+                    break
+            boundary = max(boundaries, key=lambda r:r['index'], default=None)
+            if boundary and boundary['index'] > self.stable_index:
+                target = max(0., boundary['end']-self.overlap)
+                context = [r for r in stable if r['start'] <= target]
+                if context:
+                    anchor = max(context, key=lambda r:r['index'])
+                    self.window_begin, self.window_cursor = anchor['start'], anchor['index']
+                    self.stable_index = boundary['index']
+                    window_rule = 'punctuation'
+            if available-self.window_begin > self.window:
+                context = [r for r in stable if r['start'] <= available-self.window]
+                if context:
+                    anchor = max(context, key=lambda r:r['index'])
+                    if anchor['index'] > self.window_cursor:
+                        self.window_begin, self.window_cursor = anchor['start'], anchor['index']
+                        self.stable_index = max(self.stable_index, anchor['index']-1)
+                        window_rule = 'bounded_fallback'
+            begin, cursor = self.window_begin, self.window_cursor
+            if window_rule == 'legacy':
+                window_rule = 'current_tail'
+        elif not self.done and not resync:
             history = self.latest_starts if self.cursor_from_starts else self.latest
             anchors = [u for u in history.values() if u["start"] <= available - self.window]
             if anchors:
@@ -237,6 +362,7 @@ class ResponseAlignment:
                         "reason": "cursor_lost", "audio_seconds": available,
                         "message": "Text cursor lost; waiting for complete-response repair"}
         self.last_profile.update(window_start=begin, window_seconds=available-begin,
+                                 window_rule=window_rule, stable_index=self.stable_index,
                                  cursor=cursor, input_units=len(labels)-cursor,
                                  prepare_seconds=time.monotonic()-started, inference_ran=True)
         inference_started = time.monotonic()
@@ -255,7 +381,14 @@ class ResponseAlignment:
             absolute_rows.append(row)
             if self.done or row["end"] <= available - self.tail:
                 candidates.append(row)
-        start_update = self.update_starts(absolute_rows, available, self.done or resync, started)
+        if self.hybrid_window:
+            # Recomputed context is input only: published stable prefix is immutable.
+            candidates = [r for r in candidates if r['index'] > self.stable_index or r['index'] not in self.latest]
+            absolute_rows = [r for r in absolute_rows if r['index'] > self.stable_index or r['index'] not in self.latest_starts]
+        replace = (self.done or resync) and not (self.hybrid_window or self.punctuation_window)
+        previous_starts, previous_start_version = dict(self.latest_starts), self.start_version
+        previous_removed = set(self.removed_starts)
+        start_update = self.update_starts(absolute_rows, available, replace, started)
         changes = []
         for row in candidates:
             old = self.latest.get(row["index"])
@@ -267,11 +400,21 @@ class ResponseAlignment:
                                     "new_start": row["start"], "new_end": row["end"],
                                     "shift_ms": round(shift * 1000, 2)})
         previous_indices = set(self.latest)
-        merged = {} if self.done or resync else dict(self.latest)
+        merged = {} if replace else dict(self.latest)
         merged.update((u["index"], u) for u in candidates)
         result = sorted(merged.values(), key=lambda u: u["index"])
         ordered = all(a["end"] <= b["start"] + .001 for a, b in zip(result, result[1:]))
         if not ordered:
+            if self.hybrid_window and retry_begin is None and begin > 0:
+                # Retry once with about one extra second of overlapping context.
+                context = [r for r in self.latest.values() if r['start'] <= max(0.,begin-1.)]
+                anchor = max(context,key=lambda r:r['index'],default=None)
+                retry = (anchor['start'],anchor['index']) if anchor else (0.,0)
+                self.latest_starts, self.start_version = previous_starts, previous_start_version
+                self.removed_starts = previous_removed
+                result = self._update(backend,retry_begin=retry)
+                result['boundary_retry'] = True
+                return result
             self.last_profile['merge_seconds'] = time.monotonic()-merge_started
             self.last_samples = len(self.data) // 2
             self.force_resync = self.resync_every > 0
@@ -280,6 +423,11 @@ class ResponseAlignment:
                     "start_update": start_update,
                     "message": ("Conflicting window discarded; scheduling prefix repair" if self.force_resync
                                 else "Conflicting window discarded; prefix repair disabled")}
+        if self.hybrid_window:
+            for row in candidates:
+                old = self.latest.get(row['index'])
+                unchanged = old and max(abs(old['start']-row['start']), abs(old['end']-row['end'])) <= .08
+                self.stable_observations[row['index']] = self.stable_observations.get(row['index'],0)+1 if unchanged else 1
         self.latest = merged
         self.force_resync = False
         self.last_samples = len(self.data) // 2
@@ -290,8 +438,11 @@ class ResponseAlignment:
         return {"kind": "alignment.final" if self.done else "alignment.update",
                 "response_id": self.response_id, "version": self.version,
                 "text": self.text,
-                "provisional": not self.done, "audio_seconds": available,
-                "scope": "final_repair" if self.done else "prefix_resync" if resync else "recent_window",
+                "provisional": not self.done or self.punctuation_window, "audio_seconds": available,
+                "scope": ("final_window" if self.done else "punctuation_window") if self.punctuation_window else ("final_window" if self.done else "hybrid_window") if self.hybrid_window
+                         else "final_repair" if self.done else "prefix_resync" if resync else "recent_window",
+                "full_repair": self.done and not (self.hybrid_window or self.punctuation_window),
+                "window_rule": window_rule,
                 "resync_reason": resync_reason if resync else None,
                 "window_start": begin, "window_seconds": available - begin,
                 "estimated_tokens": estimated, "compute_seconds": time.monotonic() - started,
@@ -307,7 +458,9 @@ def _worker(incoming, outgoing, model_path, log_path, alignment_options=None, ba
     with open(log_path, "a", buffering=1) as log, contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
         try:
             backend = MonotonicBackend(model_path, **(backend_options or {}))
-            outgoing.put({"kind": "alignment.ready"})
+            warmup = backend.warmup() if callable(getattr(backend,'warmup',None)) else {}
+            outgoing.put({"kind": "alignment.ready", "device": getattr(backend, "device", "unknown"),
+                          "python": __import__('sys').executable, "warmup": warmup})
             states = OrderedDict()
             closed = set()
             staged_audio = {}
@@ -409,6 +562,8 @@ class StreamingTimestamps:
         self.alignment_options = dict(alignment_options or {})
         self.backend_options = dict(backend_options or {})
         for name, value in self.backend_options.items():
+            if name == 'device' and value in {'auto', 'cpu', 'cuda', 'cuda:0'}:
+                continue
             if name in {'reuse_predictor', 'quantized'} and type(value) is bool:
                 continue
             if name == 'threads' and type(value) is int and 1 <= value <= 8:
@@ -417,11 +572,11 @@ class StreamingTimestamps:
                 continue
             raise ValueError(f'Invalid backend option: {name}')
         for name, value in self.alignment_options.items():
-            if name in {'final_repair', 'cursor_from_starts'}:
+            if name in {'final_repair', 'cursor_from_starts', 'hybrid_window', 'punctuation_window'}:
                 if type(value) is not bool:
                     raise ValueError(f'{name} must be boolean')
                 continue
-            if name not in {"window", "step", "tail", "resync_every"}:
+            if name not in {"window", "step", "tail", "resync_every", "overlap"}:
                 raise ValueError(f"Unknown alignment option: {name}")
             if not math.isfinite(value) or value < 0 or (name in {"window", "step"} and value == 0):
                 raise ValueError(f"Invalid alignment option: {name}={value}")
@@ -436,11 +591,22 @@ class StreamingTimestamps:
         self.sender = None
 
     def start(self, timeout=60):
-        context = multiprocessing.get_context("spawn")
-        self.incoming, self.outgoing = context.Queue(maxsize=1), context.Queue(maxsize=128)
-        self.process = context.Process(target=_worker, args=(self.incoming, self.outgoing, self.model_path,
-                                       str(self.directory / "alignment-worker.log"), self.alignment_options,
-                                       self.backend_options), daemon=True)
+        gpu_python = Path(os.environ.get('GUIDEBOT_TIMESTAMP_PYTHON',
+            str(Path.home()/'.conda/envs/GuideBot-timestamps-gpu/bin/python')))
+        external = os.environ.get('GUIDEBOT_TIMESTAMP_PYTHON') or (
+            self.backend_options.get('device') in {'auto', 'cuda', 'cuda:0'} and gpu_python.is_file())
+        if external:
+            from .process_worker import LocalQueue, WorkerProcess
+            self.incoming,self.outgoing=LocalQueue(maxsize=1),LocalQueue(maxsize=128)
+            self.process=WorkerProcess(str(gpu_python),self.incoming,self.outgoing,
+                self.model_path,str(self.directory/'alignment-worker.log'),
+                self.alignment_options,self.backend_options)
+        else:
+            context = multiprocessing.get_context("spawn")
+            self.incoming, self.outgoing = context.Queue(maxsize=1), context.Queue(maxsize=128)
+            self.process = context.Process(target=_worker, args=(self.incoming, self.outgoing, self.model_path,
+                                           str(self.directory / "alignment-worker.log"), self.alignment_options,
+                                           self.backend_options), daemon=True)
         self.process.start()
         try:
             event = self.outgoing.get(timeout=timeout)

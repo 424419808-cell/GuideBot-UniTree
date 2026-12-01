@@ -9,6 +9,36 @@ import requests
 from .catalog import messages, strict_json
 
 
+def bind_quotes(row, text):
+    """Bind exact source references before validating eligible unit IDs."""
+    from .catalog import units_for
+    if 'keyframes' not in row:
+        return row
+    units = units_for(text)
+    offsets = {u['text_offset']: u['unit_id'] for u in units}
+    frames = []
+    for item in row['keyframes']:
+        if 'quote' not in item:  # Explicit legacy/offline fixture compatibility.
+            frames.append(item)
+            continue
+        if set(item) != {'frame', 'quote'}:
+            raise ValueError('Invalid quote keyframe')
+        ref = item['quote']
+        if (not isinstance(ref, dict) or set(ref) != {'text', 'occurrence'}
+                or not isinstance(ref['text'], str) or not ref['text']
+                or type(ref['occurrence']) is not int or ref['occurrence'] < 1):
+            raise ValueError('Invalid exact quote')
+        matches = [i for i in range(len(text)) if text.startswith(ref['text'], i)]
+        if len(matches) < ref['occurrence']:
+            raise ValueError('quote_not_found')
+        offset = matches[ref['occurrence']-1]
+        end = offset+len(ref['text'])
+        if offset not in offsets or any(u['text_offset'] < end < u['text_offset']+len(u['text']) for u in units):
+            raise ValueError('quote_not_unit_boundary')
+        frames.append(dict(frame=item['frame'], unit=offsets[offset]))
+    return dict(row, keyframes=frames)
+
+
 class ActionStream:
     """Decode complete action objects without guessing string/brace boundaries."""
     def __init__(self, max_actions=3):
@@ -108,7 +138,7 @@ class Planner:
             with self.session.post(self.base_url + '/chat/completions',
                                    headers={'Authorization': 'Bearer ' + self.api_key},
                                    json=dict(model=self.model, messages=prompt, stream=True,
-                                             response_format={'type': 'json_object'},
+                                             response_format={'type': 'json_object'}, stream_options={'include_usage':True},
                                              temperature=0, max_tokens=6000 if whole_text else 1200),
                                    timeout=(5, self.timeout), stream=True) as response:
                 if response.status_code != 200:
@@ -125,6 +155,10 @@ class Planner:
                     if data == '[DONE]':
                         break
                     packet = json.loads(data)
+                    if isinstance(packet.get('usage'),dict):
+                        stats['usage']=packet['usage']
+                    if isinstance(packet.get('model'),str):
+                        stats['response_model']=packet['model']
                     if 'error' in packet:
                         raise RuntimeError('DeepSeek stream error')
                     for choice in packet.get('choices', []):
@@ -140,6 +174,14 @@ class Planner:
                             stats['first_content_seconds'] = time.monotonic() - started
                         for row in stream.feed(content):
                             try:
+                                row = bind_quotes(row, payload.get('text', ''))
+                                if any(f['unit'] not in payload['eligible_anchor_ids']
+                                       for f in row.get('keyframes', [])):
+                                    raise ValueError('quote_outside_eligible_window')
+                                for frame in row.get('keyframes',[]):
+                                    allowed=payload.get('eligible_frame_choices',{}).get(str(frame['unit']))
+                                    if allowed is not None and frame['frame'] not in allowed.get(row['action'],[]):
+                                        raise ValueError('insufficient_planning_lead_for_frame')
                                 plan = self.catalog.validate(row, payload['eligible_anchor_ids'], payload['targets'],
                                                              payload.get('interaction_context'))
                                 if payload.get('timing_contract') == 'semantic_keyframes' and 'keyframes' not in plan.parameters:

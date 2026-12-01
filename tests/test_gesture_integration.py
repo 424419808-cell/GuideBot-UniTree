@@ -14,14 +14,19 @@ class GestureIntegrationTests(unittest.TestCase):
             session = RealtimeSession('dummy', Path('/tmp/unused-gesture-session'), gestures=True, gesture_service_factory=GestureService)
         self.assertIsNotNone(session.timestamps)
         self.assertFalse(session.gestures.scheduler.immediate)
-        self.assertEqual(session.speaker.startup_buffer_s, 3.)
+        self.assertEqual(session.speaker.startup_buffer_s, 0.)
+
+    def test_timestamps_without_gestures_use_gpu_punctuation_policy(self):
+        value = RealtimeSession('dummy', Path('/tmp/unused-timestamp-session'), timestamps=True)
+        self.assertEqual(value.timestamps.backend_options['device'], 'cuda:0')
+        self.assertTrue(value.timestamps.alignment_options['punctuation_window'])
 
     def session(self):
         value = RealtimeSession('dummy', Path('/tmp/unused-gesture-session'), gestures=True, gesture_service_factory=GestureService)
         self.assertEqual(value.timestamps.alignment_options,
-                         dict(window=120., step=.5, tail=.1, resync_every=0., final_repair=True))
+                         dict(window=120., step=.5, tail=.1, resync_every=0., final_repair=False, cursor_from_starts=True, punctuation_window=True))
         self.assertEqual(value.timestamps.backend_options,
-                         dict(threads=1, reuse_predictor=True, quantized=False, count_offset=-1))
+                         dict(threads=1, reuse_predictor=True, quantized=False, count_offset=-1, device='cuda:0'))
         value.timestamps = Mock()
         value.gestures = Mock()
         value.speaker = Mock()

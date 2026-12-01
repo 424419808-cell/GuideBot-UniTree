@@ -1,3 +1,268 @@
+# 2026-12-01 有界启动阶段优化完成
+
+# 首动作启动阶段优化
+
+在回退版本上作有限修改：service新增startup_planning状态，播放前/开始后前8秒内，且未committed/completed任何动作、无3秒内即将启动的scheduled动作时启用。waiting或远处候选不算已有启动保障。该阶段空结果重试间隔1.5秒、请求签名播放桶1.5秒；仍受单请求在途、可选目标与签名检查限制，并非每1.5秒必调用。到8秒或已有近期可执行动作后恢复原有退避与3秒桶。无音频时以首次请求时刻计算8秒上限，避免无限快重试。
+
+compact视图透传startup_planning布尔标志；Prompt增加启动时优先最近可执行、完整语义词组的指引，允许只输出一条及确实无目标时返回空；自指“我”等独立单字保留。没有改动作绑定、GPU时间戳、原始截止窗口、音频流程或后续全局调用策略，没有恢复之前被回退的请求机会门禁/Prompt精简。
+
+## 固定代码五轮实测
+
+相同38.68秒历史语音/文本序列，真实DeepSeek SSE、GPU字时间戳、原生offline执行。未调用StepFun、播放设备或真机。
+
+|轮次|首动作秒|对齐词组|请求|输入token|输出token|完成动作|跳过|错误|
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+|1|4.88|导览接待地点|13|120982|963|11|8|0|
+|2|4.15|珠海|11|102475|685|10|6|0|
+|3|4.15|珠海|15|139460|959|11|12|0|
+|4|4.01|珠海|11|99615|735|10|3|0|
+|5|4.01|珠海|14|129914|974|9|10|0|
+
+首动作均值4.24秒，范围4.01～4.88秒；之前回退版五轮均值6.72秒、范围4.01～11秒。本轮未出现此前长等待，但五轮同一语料不足以保证其他语料效果。
+
+代价：平均输入118489，对比回退版86614，增加约36.8%；平均请求12.8。不是省token优化。Prompt变长增加每次固定成本，输出选择与后续重规划反馈也影响总请求数；不能将全部增长归因于启动重试。完成动作均值10.2条（此前9条），仍存在候选跳过，未宣称自然度已验收。
+
+266项unittest通过/tmp/guidebot-startup-tests.log；新增启动空结果不等待6秒、近期排定动作结束启动模式、未知/远期候选不算保障、无音频亦有8秒上限的回归。diff检查通过。原真机9动作缓存未替换，未提交推送。
+
+证据~/Desktop/GuideBot-token-review/startup；实验startup-20261201-r1…r5。
+
+# 2026-12-01 回退后五轮真实usage测试完成
+
+# 回退后实际 API token 五轮测试
+
+固定回退后代码，同一38.68秒历史文本和语音流；真实DeepSeek SSE、GPU字时间戳、原生offline执行。未调用StepFun、未开启播放设备或驱动真机；没有改代码。逐请求真实usage见requests.json，统计与代码哈希见summary.json/code-snapshot.json。
+
+|轮次|请求|输入token|输出token|合计token|缓存命中|缓存未命中|动作完成|首动作秒|错误|
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|1|11|100006|649|100655|66048|33958|10|4.01|0|
+|2|11|97773|697|98470|66048|31725|7|5.88|0|
+|3|7|59197|355|59552|41984|17213|8|11.00|0|
+|4|9|78193|551|78744|54144|24049|9|8.57|0|
+|5|11|97900|754|98654|66048|31852|11|4.15|0|
+
+- calls：平均9.8，范围7.00～11.00。
+- prompt_tokens：平均86613.8，范围59197.00～100006.00。
+- completion_tokens：平均601.2，范围355.00～754.00。
+- total_tokens：平均87215.0，范围59552.00～100655.00。
+- prompt_cache_hit_tokens：平均58854.4，范围41984.00～66048.00。
+- prompt_cache_miss_tokens：平均27759.4，范围17213.00～33958.00。
+- completed：平均9.0，范围7.00～11.00。
+- first_action_s：平均6.7，范围4.01～11.00。
+
+输入最大/最小为1.69倍，回退后仍不稳定在历史单轮71431。原因不能只归为模型随机性：模型选择、SSE返回时延、GPU/调度到达时序与自动重规划共同决定调用路径；temperature=0不保证相同流式轨迹。缓存命中率变化影响实际费用，token不可直接换算价格。
+
+上一阶段收紧请求版本五轮平均输入54266、完成5～9动作；本次回退五轮平均输入86614、完成7～11动作。此为有限样本顺序运行对比，非严格配对实验，不据此承诺长期比例或自然度提升。本次各轮171/171字对齐，错误为0。
+
+原始实验：~/.local/state/guidebot/experiments/rollback-token-20261201-r1…r5。未替换桌面真机9动作缓存，也未修改业务逻辑。
+
+
+# 2026-12-01 用户要求回退后续Prompt和请求优化，已恢复低风险压缩阶段
+
+当前权威状态：撤销精简固定Prompt以及两轮减少无效请求/规划机会门禁的后续实验。prompt_stream.md从桌面prompt-and-calls/prompt-before.md逐字恢复并cmp一致。service恢复低风险压缩阶段行为：valid_actions决定空结果退避1.5→3→6秒，播放头3秒桶/历史状态/拒绝反馈签名触发最终时间戳后的补规划，scheduled近期覆盖门禁，_plan_due在scheduler.tick之前；删除last_opportunity/submitted_job_count/evidence_pending_at、新候选统计、短前缀等待、400ms合并以及6/12秒机会门禁。保留compact_v1模型输入、全量本地校验、usage记录、GPU时间戳、SSE、候选池和过期跳过等早期功能。tests/test_tail_replanning.py恢复阶段原有3项，263项unittest通过/tmp/guidebot-token-rollback-tests.log，diff检查通过。未调用API/StepFun/设备/真机。
+
+回退前3文件备份：~/.local/state/guidebot/backups/before-token-rollback-1796117948587510080。当前Prompt导出已更新~/Desktop/GuideBot-prompt-review/current。历史实验报告和回放文件为历史证据保留，特别是“最新9动作”入口仍是后来实验的缓存回放，不能用于证明当前回退代码效果。未提交推送。以下旧记录仅为历史，不代表当前启用的逻辑。
+
+# 2026-12-01 收紧请求触发完成，五轮保留局限
+
+# 收紧重复规划请求：实现与五轮验证
+
+代码 GuideBot/gesture/service.py；不改Prompt、语音播放、SSE逐动作处理、时间戳计算或动作原始截止窗口。本地scheduler.tick先执行，未提交候选仍可重选。
+
+1. 移除执行状态和拒绝反馈对“新证据”的单独触发作用；不再用播放头3秒桶或动作历史摘要作为请求身份。
+2. 规划机会按未被近期选中动作覆盖的可规划unit集合与已知时间戳集合比较。已有两条近期scheduled/committed动作时不重复调用；真正新增至少两个目标或已知时间戳可突破普通退避。unit增量是低风险近似，尚非语言学完整词组识别。
+3. 无新增有效候选采用有界退避，并检查目标范围是否变化。普通刷新至少3秒；已有失败且没有新证据实际至少6秒，连续失败升至12秒。即使计时到期，相同目标/对齐集合也不重发。目标窗口关闭会退出eligible，不做同句顺延。
+4. 已有可执行动作且目标提前量充足时，新增声学证据合并400毫秒；首次请求和紧迫窗口不增加该等待。保持每回复单请求在途，不排队发送旧输入。
+
+此版未新增独立的失败原因分类器：重复/冲突仍由本地已有处理逻辑解决，API门禁统一看是否新增可用候选及规划机会变化。时间戳数值修订但已知unit集合不变时，本地仍重编译已有候选，不会仅为数值变化调模型。
+
+## 固定代码五轮
+
+同一38.68秒原始录音和文本到达序列；真实DeepSeek SSE、GPU时间戳、原生offline执行；不调用StepFun、不开播放设备、不上真机。
+
+|轮次|请求|输入token|未命中token|完成动作|首动作秒|跳过|错误|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|1|7|47314|19666|5|10.13|3|0|
+|2|8|55000|23384|5|7.44|5|0|
+|3|7|45337|17561|7|7.12|2|0|
+|4|10|68922|29370|9|3.19|4|0|
+|5|8|54759|23015|8|2.45|4|0|
+
+平均输入54266；最大/最小1.52倍。前一版3轮平均67774、最大/最小2.26倍，本轮平均低约19.9%。全部5轮输入低于更早压缩版单轮71431，但这些是有限样本、不同轮次数的观察，不是长期稳定性或费用同比证明。缓存状态会变化。
+
+动作完成5～9条，部分首动作7～10秒，不能宣称已同时实现最优动作覆盖和最低时延。降低无效重试有改善，但模型目标选择与返回速度仍影响结果；动作数量下降不能全部归因于门禁，也不能排除门禁贡献。保留全部五轮，不只选最好结果。旧真机9动作回放入口及其文件没有替换。
+
+272项unittest通过（/tmp/guidebot-request-gate-tests.log），git diff --check通过。新增/更新回归覆盖执行状态不能单独触发、重复反馈不能触发、新目标范围可在最终时间戳后继续规划、新时间戳可突破退避等。未提交、推送或启动真机。
+
+证据 ~/Desktop/GuideBot-token-review/request-gate；实验 request-gate-20261201-r1…r5。
+
+# 2026-12-01 重复测试推翻稳定省token结论
+
+# 当前代码重复测试：尚未证明稳定省 token
+
+固定当前代码、同一38.68秒历史文本/语音流，连续3轮真实DeepSeek SSE、GPU时间戳与原生offline执行。没有改代码、没有StepFun或真机。temperature=0也不保证服务端输出与实时调度路径完全一致。
+
+|轮次|API请求|输入token|输出token|缓存未命中|完成动作|无新增有效候选请求|
+|---|---:|---:|---:|---:|---:|---:|
+|1|15|102806|1015|43414|7|8|
+|2|8|55067|621|23451|8|3|
+|3|7|45450|430|17674|8|3|
+
+平均输入 67774，相对修改前单轮71431约-5.1%；最高/最低 2.26倍。三轮不足以估计长期分布，且旧版只有单轮基准，不能得出稳定收益或长期退化比例。此前最终一轮46049（-35.5%）只是单轮结果，不能代表稳定收益。
+
+确定性收益：同一8份历史payload固定对比71215→54695（-23.2%），每请求系统内容少2065个官方V4估算token。整段收益会被请求数、动态输入、模型输出与到达时间带来的反馈改变。缓存状态也影响真实费用。
+
+当前结论：Prompt精简有效；调用策略尚未通过成本稳定性验收。后续应优先约束无效重试和执行状态触发频率，同时保留真正新文本/时间戳的重规划机会，再做多轮成对对照。此次仅测试记录，不改代码或演示文件。
+
+# 2026-12-01 Prompt 精简与重复请求优化
+
+本次保留完整累计文本、全文 occurrence 引用、本地全精度约束与时间戳，以及 SSE 完整动作到达即处理。没有改动播放或动作截止窗口规则。
+
+- 合并固定 Prompt 中重复规则，保留关键边界与三个示例；优先下一段可执行语义。
+- 本地调度先处理候选，再判断是否需要模型；运行中动作与下一条待执行动作共同计入覆盖。
+- 空结果、重复结果、到达即不可用的结果按无新增有效候选退避；新时间戳和实际执行状态变化允许及时重规划。
+- 拒绝反馈不再被误认作外部新证据而立即重试；无新证据保留 12 秒兜底检查。不是每 12 秒固定请求，仍需有可规划内容且输入签名变化。
+- 极短、不完整的流式尾部有界等待更多文本。
+
+|指标|上一阶段低风险压缩|最终代码本轮实测|
+|---|---:|---:|
+|API请求|8.00|7.00|
+|输入token|71431.00|46049.00|
+|输出token|632.00|440.00|
+|缓存命中token|47104.00|26496.00|
+|缓存未命中token|24327.00|19553.00|
+|首动作秒|4.01|3.19|
+|完成动作|12.00|9.00|
+|跳过候选|4.00|2.00|
+|执行错误|0.00|0.00|
+
+同一 8 份历史输入固定对比：71215 → 54695 内容 token，为离线估算。线上结果来自同一 38.68 秒录音/文本到达序列、CUDA 时间戳、真实 DeepSeek SSE 和原生 offline Player；171/171 字对齐。未调用 StepFun、播放设备或真机。
+
+输入 token 降幅不能直接换算费用；缓存未命中仅小幅下降。动作数量与语义分布也有变化，不声称自然度或所有场景稳定性已验收。此前试验曾出现 11/13 次请求及首动作约 8 秒，完整保留在 live-trials.json，不能仅凭最终一轮保证降调用量。当前机制通过回归，仍需多段语料及用户真机体验验证。
+
+270 项 unittest 通过；当前修改未提交或推送。
+
+[播放语音与查看对齐](http://127.0.0.1:8765/prompt-and-calls/index.html)（需本地预览服务可访问）。
+
+证据：~/Desktop/GuideBot-token-review/prompt-and-calls；最终实验 prompt-calls-20261201-reviewed。名字带 accepted 的中间试验不是验收结果。
+
+# 2026-12-01 低风险输入压缩完成
+
+用户授权先低风险压缩。新增gesture/compact.py，service在线标compact_v1，catalog.messages只构造模型视图（本地payload/Planner校验始终用完整原精度）。全文text和quote协议、模型配置不改。quotes列式表保留文字/出现次数/context/时间，repeated_quotes保留完整词组occurrence，frame_options对相同可用帧集合分组并复用固定action_ids，显式区分未知与已知空组。去重4拒绝、3已完成历史，全部活跃候选及anchor_context保留；过去完整锚点/units等只本地保存。动作编号及最低时长放固定System后缀，消息前缀实测命中缓存。request日志新增model-input.json，input.json仍完整payload。export_prompt.py输出当前真实compact系统格式及合成示例，历史actual-request快照不动。
+
+同9份历史payload/当前模板/官方V4内容token离线对比286589→79524（-72.25%），工具tools/gesture/compare_compact_tokens.py与桌面token-review/compact可复现；不是旧实际账单。前两轮实测完成9/8条但首次动作均11.6秒，识别未知frame_options=[]容易被模型理解为全不可用；未验收，随后明确pending状态/未知可先规划和已知choices=[]区别。
+
+最终compact-input-20261201-final真DeepSeek/GPU/原生offline：38.68秒171/171，12下发12原生完成，4候选跳过、0取消、0输出校验错误、0执行错误，首动作4.01s（未压缩对照4.76）。8请求实际usage输入71431/输出632/总72063，缓存命中47104/未命中24327。配置deepseek-chat未改，但服务端response_model明确为deepseek-flash；不再仅凭配置别名推断实际模型。模型输出不同，不声称全部执行数收益来自压缩，也不宣称自然度已验收。
+
+桌面token-review/compact/report.md、summary.json、live-trials.json及actual-request-000003（实际输入+usage）完整保留三轮；网页新增compact-input/，旧根目录六动作不改、不影响真机缓存回放。稳定前缀/约束还原/不改本地数据/历史有界/未知和已知空约束等回归，263项通过/tmp/guidebot-compact-tests.log，diff检查通过。未调用StepFun/播放设备/真机，未提交推送；未继续滚动文本窗口或切换模型，等待本阶段用户review。
+
+# 2026-12-01 token开销核查与usage记录
+
+用户询问DeepSeek Flash与每次请求token、相对main成本。读取配置仅输出host/model，确认官方api.deepseek.com、deepseek-chat，未暴露密钥。浏览官方当前价格/接口说明，官方当前Flash模型名deepseek-flash；现有chat别名底层计费需usage/model/账单确认，不能从名字推断价差。未切模型、未额外调用API。
+
+旧Planner未保存usage。现在请求stream_options.include_usage=True，保存任意SSE chunk中的usage以及response_model到stats，自动落result.json/gesture.planner_result；支持final-content与usage-only两种格式，兼容字段缺失，不把估算当真实。新增test_planner_usage，258项通过/tmp/guidebot-token-usage-tests.log。
+
+从官方cdn.deepseek.com/api-docs/deepseek_v4_tokenizer.zip下载，仅读取tokenizer.json/config（不执行下载Python），放用户.local/share/guidebot/tokenizers/deepseek-v4。main只读worktree /tmp/guidebot-main-token-review cf5b227，导出main真实24动作System Prompt，按同一38.68秒回复重建10文本批次；当前用tail-replanning9次历史真实快照（25动作）。V4内容token估算当前输入285104 vs main35152≈8.11倍，不是同模型账单或cache费用比。当前每次输入6935～52612；第5次49812=system5024+user44788，其中eligible_frame_choices单字段28832、eligible_quotes5127、alignment_anchors3970、units3421，是主要膨胀来源。未假称main实际发出了10次API请求或有完整输出费用。
+
+产物 ~/Desktop/GuideBot-token-review/report.md、offline-comparison.json、requests.csv。后续可先压缩全量frame矩阵/重复JSON字段，再A/B测试Flash非思考模式；本轮仅诊断和用量记录，不调整规划输入或切换模型。未提交推送。
+
+# 2026-12-01 清理在线Prompt遗留说明
+
+用户要求整理遗留文字。仅更新正式prompt_stream.md文案：移除示例旧unit编号与“L_Center_Rest不存在”断言，改以当前动作库为准；全部示例说明采用原文quote，“视/音”示例改完整“视觉/语音”；明确累计文本输入、全文occurrence、词首对齐、unit仅输入辅助、hold=0仍保留资产最低保持；替代方案描述与候选池保持一致。未新增自指语义硬限制，离线preplan的有效unit协议不变。
+
+重新导出桌面GuideBot-prompt-review/current完整system/actions/messages.example，actual-request-000005历史快照保持原样。6项Prompt测试+8项流式关键帧测试通过，diff检查通过。未调用模型/音频/真机，未提交推送。
+
+# 2026-12-01 修复最终时间戳后停止规划
+
+用户授权修复foxy-9dv5ruto后半段无动作。移除“相同文本必须有新alignment版本”门禁；已提交快照不变时仍按播放头3秒桶/队列状态/校验拒绝触发，有界1.5秒起、连续无有效输出退避3/6秒，保留进行中请求/池满/足够未来覆盖抑制。未完成文本的debounce只对新文本应用，避免cloud完成状态缺失时再次卡住。校验拒绝反馈记录到PlanningReply.validation_rejections，纳入签名和反馈；eligible_quotes增加全局出现次数/context，eligible_repeated_quotes列出重复词组的正确occurrence。
+
+当前同源38.68秒录音、真实历史增量/包时序、真实DeepSeek、GPU+原生offline复测tail-replanning-20261201：7下发7原生完成，171/171对齐，3跳过、0执行错误。模型9次请求，相对播放0.4/1.5/3.1/6.1/10.3/13.1/18.6/21.5/32.5秒；原始会话时间戳约11.5秒结束后仍能继续请求。18.6/21.5/32.5三次返回空列表，不把请求成功冒充新增候选；晚段已有28.67建议/32.74沙盘/36.81吗三动作。模型输出与真机原轮不同，非单因素性能结论。
+
+桌面交付新增tail-replanning子目录（旧6动作根目录不改，不影响真机缓存回放），HTTP8765/tail-replanning/index.html。新增回归验证固定最终alignment版本仍重问、进度桶限流、连续空结果退避、重复沙盘全局occurrence=2。257项通过/tmp/guidebot-tail-tests.log，diff检查通过。未调用StepFun、未打开音频或真机、未提交推送；正式实时测试需用户重启原main命令并Enter。
+
+# 2026-12-01 真机准备序列名修复
+
+用户实际运行后stream-rehearsal-1796097094571466944/events.jsonl报invalid sequence_name；native日志确认已接管后准备neutral请求拒绝，随后返回启动姿态并释放，未启动音频/六条正式动作。原因新增真机入口直接用prepare-neutral/finish-neutral作为sequence_name，原生不接受连字符。
+
+新增neutral_request将sequence_name规范为prepare_neutral/finish_neutral，job_id仍保留连字符；准备与收尾序列一起加入load只读原生check-sequence预检。两条辅助动作和6条正式动作均通过真实原生预检；回归同时验证旧非法名确实被原生拒绝、新名被接受。未绕过限位/姿态/期限门禁，未再次启动设备，仍需用户原桌面脚本手动Enter。全套日志/tmp/guidebot-neutral-name-fix-tests.log，未提交推送。
+
+# 2026-12-01 真机回放入口准备（未启动设备）
+
+用户要求真机观察效果。遵守AGENTS.md手动Enter门：新增tools/gesture/rehearse_stream_demo.py，默认只读，--robot后仍须用户在终端按Enter；未代按、未启动真机/扬声器。桌面启动脚本 ~/Desktop/GuideBot-真机回放.sh。使用当前网页同一组已成功的6条时序/30.48s音频，不重新调用DeepSeek/GPU规划，更不调用StepFun，不冒充在线推理真机验收。
+
+只读验证真实PCM sha256、原生完成记录、动作可用、阶段翻译一致性/原生check-sequence、串行窗口及音频边界；按Enter后重新验证防文件变化。复用MotionRuntime及SDK隔离环境、G1Speaker首次成功提交播放时钟，先neutral2s准备再播放，逐命令原定start/core/hold/end下发并等待job完成。音频中断/原生拒绝停止，结束回neutral并释放，Ctrl+C清理。保留原生偏差/限位门禁。
+
+真实6条只读预检通过，无设备调用。4项新测试覆盖默认不构造设备、非空输入取消、音频指纹变化拒绝、接管失败清理；全套253项结果见/tmp/guidebot-robot-rehearsal-tests.log。下一步需用户运行桌面脚本并亲自Enter，之后根据stream-rehearsal-*日志核验实际效果。未提交推送。
+
+# 2026-12-01 候选池、组合选择与动态提前量完成
+
+用户授权按讨论方案实施。新增gesture/selection.py：最多24个未提交候选，O(n²)区间路径选择，语义/节拍启发式、准备余量/占用/裁剪/重复项权重，0.15切换门槛；committed/completed固定不抢占。冲突候选gesture.deferred保留waiting，不永久跳过；窗口不足才终止（暂存到期candidate_window_expired）。同关键词替代方案保留备选，不收到即取消旧方案。executor_busy等待而非直接丢弃。diagnostics区分deferred与skipped并记录candidate_states。
+
+service新增最近8请求完整对象延迟p80+.2秒（初始1.5、夹0.6～4）；已知锚点逐动作帧提前量列表/本地校验，未知后文用保守语速估计只作输入筛选，不用估计时间执行；recent_rejections含原因/最低阶段时长。两条未来暂选且无新增文本/失败时抑制重复请求，.8秒最小调用间隔，满池24不再请求。保留现有GPU、背压、SSE逐对象、自动重规划、音频零等待、固定1秒入口/批准下限、原end裁剪、不顺延。
+
+原同录音背压修复基线4完成/8跳过/0取消/0执行错误/7请求。新首轮stream-demo-20261201-candidate-pool：5完成/1跳过/5请求。最终版本（加重复扣分）stream-demo-20261201-candidate-pool-final：6下发6原生Player完成/1候选到期/0取消/0错误/7请求，GPU147/147；首动作2.769s（基线10.799s）。动作R_Draw_In_Hold2.769–4.520、B_Single_Emphasis9.925–12.425、L_Forward_Point14.180–15.680、B_Guiding_Swing17.650–19.850、R_Upright_Split23.260–25.070、L_Short_Nudge26.539–27.990。真实DeepSeek不同输出，不能把全部收益归因于调度器，也未证明请求数稳定下降。
+
+新增tools/gesture/replay_candidates.py固定历史text/planned/alignment到达时间，不调用模型/设备，生产sequence校验+虚拟完成；最终candidate-pool-fixed-replay-20261201-final仍4条下发，r:8从暂存恢复，验证行为而非增加同候选数量。24候选1000次本地选择中位0.251ms、p95 0.272ms。
+
+桌面index/audio/data更新最终6条回放；before-candidate-pool保留旧4条，previous-run仍旧3条，comparison.json含两次新结果和固定回放。http localhost8765可刷新。实际headless Firefox渲染、Node脚本校验；测试覆盖候选恢复/过期/已提交锁定/最优区间组合/切换门槛/池上限/动态延迟/帧提前量/诊断区分。249项全套通过日志/tmp/guidebot-candidate-final-tests.log，diff检查通过。未调用StepFun、未打开音频设备/真机、未提交推送，用户资产改动保持。
+
+# 2026-12-01 时间戳迟到根因：跨Python管道背压修复
+
+用户追问4.96秒是否时间戳迟到。核查旧long回放：unit10“周”/13“餐”/18“抱”首次starts均4.9559s，GPU当次210ms，但输入queue_wait2.954s；此前反复计算同一1.86s音频，排队峰值3.916s。根因process_worker写入线程迅速排空父有界队列到OS管道，子输入线程被maxsize1阻塞，导致大量旧text快照FIFO逐条触发推理，破坏原pending合并。
+
+新增消费credit/ack：子Input.get真正取出消息才发_transport_ack，父写线程等待确认再发下一条，主send仍非阻塞、pending继续合并；控制ack在父读取线程过滤，不流入业务。新增writer等待ack回归。相同30.48s原始delta/音频时序、当前GPU、真实DeepSeek复测：unit7首次4.743→1.233s，unit10 4.956→1.233s，unit13→1.644s，unit18→2.001s；队列中位0.618→0.0066s，最大3.916→0.278s。4条原生完整执行R_Short_Nudge/L_Forward_Point/R_Upright_Split/L_Short_Nudge，147/147对齐，零执行错误，另8候选跳过（模型返回不同，不能宣称所有规划指标改善）。证据 ~/.local/state/guidebot/experiments/stream-demo-20261201-backpressure/。
+
+桌面交付root index/audio/data更新为本次复测；旧3条结果完整保留previous-run/，页面链接可对照。原HTTP localhost8765继续提供。回归日志/tmp/guidebot-backpressure-tests.log。未启动音频或真机、未调用StepFun、未推送。
+
+# 2026-12-01 实时流式动作演示（无StepFun/无真机）
+
+用户授权实际模拟并交付语音/时间戳/动作对齐，要求有真正成功执行的命令。新增tools/gesture/stream_recorded_demo.py：读取完整历史speaker参考与原始text delta/audio bytes/arrival时间，24k→16k累计采样游标分片；按墙钟回放，首音频立即启动虚拟播放，不加历史3秒缓存，不预先对齐/偷看后续text。只取DeepSeek配置并实际调用SSE；当前独立GPU工作进程实时计算。生产GestureService/Scheduler/MotionExecutor→唯一socket原生--offline-server，按原定wall时刻提交完整deadline命令，轮询job_id running/completed/rejected及commanded_arm；无StepFun请求/音频设备/DDS/真机。
+
+18.12秒来源foxy-vsjgtjp9/80b25ae5...：52text delta/116audio包，86/86单元；2条原生完成R_Forward_Point/B_Neutral_Rest，另4候选跳过。30.48秒来源foxy-m8kk_ryk/7087dbfb...：147/147单元，3条命令全部原生完成，无执行错误：B_Lateral_Beat 10.059–11.660s（“不能”11.460），L_Forward_Point14.170–15.470s（“前台”15.170），R_Upright_Split23.110–24.820s（frame0“快餐”24.110/frame1“粤菜”24.820）。原生关节采样估计到位偏差29.9/23.1/16.0/23.1ms，约10ms轮询、最大关节差≤0.02rad最近姿态采样，不能称声学真值/硬实时。另6候选窗口不足跳过、0取消，完整日志/网页未隐藏。
+
+产物桌面 ~/Desktop/GuideBot-stream-demo-20261201/index.html（独立音频内嵌/逐字高亮/动作条/精确表/全部失败原因），speech.wav、speech-marked.wav、timestamps.json、alignment.csv、summary/native-execution/commands/provenance.json；short-example内另一个演示。实验原始目录 ~/.local/state/guidebot/experiments/stream-demo-20261201-{attempt3,long}/，planner-requests含真实输入输出耗时。初次attempt1分片比例错误被完整性检查拦截，未调用模型；attempt2原生未接管导致2命令拒绝，记录保留，随后修复测试工具显式离线接管，未把它冒充成功。
+
+已headless Firefox实际渲染页面、Node检查脚本，截图/tmp/guidebot-stream-demo.png；更新后加入原生实测到位时间。240项全套通过/tmp/guidebot-recorded-demo-tests.log，diff检查通过。尚未做真机验收，无StepFun调用，无自动音频播放，未提交推送，用户资产改动保持。
+
+# 2026-12-01 main GPU标点窗口对比与正式切换
+
+用户要求先同GPU对比main再切换。fetch确认origin/main cf5b227。tools/timestamps/compare_main_hybrid.py运行时固定main SHA并保存源码，通过同一个main GPU后端、固定随机种子、交替顺序比较。4段完整录音6.34/6.66/6.74/18.12秒，26/26/26/86单元，每策略2遍。8次main累计20.388s、hybrid27.666s；逐轮p95中位148ms vs316ms，最大252ms vs433ms，顺序告警0 vs6，修订560 vs940，最终覆盖均8/8完整。逐轮模拟ready滞后中位476ms vs489ms。最终文本提前提供，非原始delta/声学真值，3段为相似短问候，样本量有限。证据 ~/.local/state/guidebot/experiments/main-vs-hybrid-gpu-20261201/summary.json及固定main源码。结论：当前混合优点不足，默认改main标点窗；混合仅离线保留。
+
+迁入main标点end切窗/尾窗完整补齐与CUDA预热。显式--timestamps和动作对齐均使用GPU策略；在线配置window120(无标点不硬裁)、step.5/tail.1/final_repairFalse/punctuation_windowTrue、device默认cuda:0。保留当前动作自动重规划、原文绑定、原窗口裁剪、不顺延以及音频不等待。
+
+本账户克隆独立 ~/.conda/envs/GuideBot-timestamps-gpu（Python3.8/torch2.0.0+nv23.05/CUDA11.4，pip check通过），原GuideBot Python3.10不变。最初offline clone缺缓存，默认channels又遇ToS；改--override-channels -c conda-forge成功，不接受其他条款。新增process_worker有界队列+JSON/base64跨Python协议，子进程环境去除PYTHONPATH/PYTHONHOME/LD_LIBRARY_PATH、禁用用户site及pyc写入。无需依赖其他用户环境。cuda不可用明确失败；环境GUIDEBOT_TIMESTAMP_PYTHON可覆盖，device=cpu可显式回退。
+
+真实主GuideBot3.10→本账户GPU3.8工作进程→实际模型/录音验收，ready记录cuda:0、实际Python和2次预热；完整26/26、零warning，无音频/机器人/API。证据 ~/.local/state/guidebot/experiments/gpu-worker-integration-20261201/summary.json；取消后旧回复输出过滤也已纳入最终复测脚本。237项单元测试通过/tmp/guidebot-gpu-final-tests.log；最终IPC复测日志/tmp/guidebot-gpu-worker-final.log。未提交推送，保留所有用户资产改动。
+
+# 2026-12-01 GPU离线实测补充
+
+用户追问后进一步检查现成环境，发现/home/fk/.conda/envs/GuideBot-torch-gpu/bin/python可读可执行，torch2.0.0+nv23.05、CUDA11.4、Orin、cuda.is_available=True。仅通过PYTHONDONTWRITEBYTECODE=1借用解释器运行本仓库离线compare_hybrid，不改对方环境依赖，不启动音频或机器人；当前kwx GuideBot仍torch2.5.1 CPU，正式入口未迁移。
+
+同一完整6.66s/26单元录音GPU实测：sliding累计2.855s/中位0.189s/最大0.267s，hybrid累计2.407s/中位0.156s/最大0.436s；两者26/26覆盖、零warning；修订101→71。模拟start可用中位滞后sliding0.536s、hybrid0.551s，说明GPU混合并非所有延迟指标更优。证据 ~/.local/state/guidebot/experiments/hybrid-window-20261201-gpu/summary.json，日志/tmp/guidebot-hybrid-gpu.log。之前CPU对照是torch2.5.1，不是严格同版本硬件消融；尝试在NVIDIA GPU环境强制CPU，静音预热时predictor返回NaN导致退出，证据/tmp/guidebot-hybrid-gpu-env-cpu.log，不能用这次失败声称同环境CPU/GPU性能比。无生产代码修改、无依赖安装、未提交推送。
+
+# 2026-12-01 混合时间戳窗口试验
+
+用户授权尝试GPU/标点窗口/长句滑窗组合。ResponseAlignment新增hybrid_window/overlap，默认在线开启，12秒回退目标+300ms重叠。标点需完整end落在尾部保留范围外，且两次结果漂移≤80ms才可推进；冻结前缀，保留重叠上下文。无标点按稳定字起点回退；没有可靠边界则保留音频，12秒不是严格硬上限。冲突扩展约1秒上下文重试一次，失败沿用原warning保护。结束使用剩余文本完整对齐当前尾窗，保留前缀，不全文修复；取消旧回复仍直接丢弃，不补截断全文。小数点/词内点不当成边界。
+
+后端支持cpu/auto/cuda:0，在线默认auto，可GUIDEBOT_TIMESTAMP_DEVICE覆盖。当前GuideBot torch2.5.1为CPU版、CUDA不可用，未装依赖、未声称GPU验收。CUDA代码含特征设备迁移和边界解码回CPU；仅设备选择/不可用错误有模拟测试。
+
+新增tools/timestamps/compare_hybrid.py，无API/播放/机器人，仅保存的speaker PCM；最终全文提前给定、0.5秒块模拟，不冒充历史增量和墙钟回放。foxy-rszzat6_第一条完整6.66s/26单元：串行最终对照sliding累计7.448s、hybrid6.291s；修订101→71，覆盖26/26→26/26，均零告警；单次最慢0.773→1.190s（边界重试），不能宣称最坏延迟更优。模拟start可用中位滞后0.892→0.762s，仅模型估计时间参考非声学真值。证据 ~/.local/state/guidebot/experiments/hybrid-window-20261201-retry/summary.json。无标点+4秒阈值压力样本在final-no-punctuation目录，混合26/26无warning、修订反而104→113，说明不是所有指标都优。第二轮音频received17.28s但speaker仅8s，工具明确跳过；初次使用该截断样本曾导致final count mismatch，不能拿它做全文验收。
+
+此前并行两轮实验存在CPU竞争，耗时不用于结论；最终对照串行。新增混合前缀/尾窗/替换文本/小数点/GPU选择/边界重试测试，全套验证见/tmp/guidebot-hybrid-final-all-tests.log。未启动麦克风/扬声器/DDS运动/云API，未提交推送；用户原资产改动保留。
+
+# 2026-12-01 实机会话无动作：前向语义规划修复
+
+检查foxy-rszzat6_：第2轮播放起点约3021.49，规划到3025.16才开始，eligible仅[31]；DeepSeek选“科技创新”“现代服务业”，均不在eligible，2条被Invalid semantic keyframe anchor拒绝；第3请求播放结束取消。neutral命令被运动端接受，不能据此认定业务动作执行器故障。根因取消3秒缓存后仍只让known future+3秒锚点触发规划，提前量不足且语义范围极窄。
+
+修复在线revisit_pending路径允许已收到原文、尚无时间戳的单元提前参与语义规划，保留已提交覆盖排除；候选等待真实时间戳后才编译/裁剪/下发。新增eligible_quotes含原文偏移和alignment_known，Prompt禁止引用范围外旧词、禁止虚构未知时间；范围外引用诊断改quote_outside_eligible_window。旧离线/默认planning_anchors行为不变。226项全套通过，diff检查通过，日志/tmp/guidebot-forward-planning-tests.log。未启动API/音频/机器人，真实修复效果待重启后Enter验证。
+
+# 2026-12-01 低延迟流式动作与自动重规划
+
+在feature/streaming-gesture-narration直接修改，保留用户原有prompt_descriptions/动作metadata/prosody_catalog和Testing目录改动。语音默认启动缓存由3秒改0，保留显式环境覆盖。复用已有逐完整动作SSE回调及新锚点驱动重规划；在线Prompt切quote原文引用，本地绑定unit并校验eligible，离线unit兼容。未提交候选重新进入可规划范围，同arrival_unit的新可行方案验证后替换，失败保留旧候选，committed/completed锁定。不实现跨关键词任意替换；换未来词时按新的表达候选处理并受串行窗口约束。
+
+迟到不做同句顺延。fit_remaining_window保留原end/deadline和固定1秒入口，仅压缩可用核心/hold余量，不低于批准下限，不截断轨迹；不足跳过。裁剪后不保证原关键词逐帧精确同步。旧fixed_deadline执行兼容保留，但LLM请求仍禁止该旧合同。
+
+旧测试更新：缓存0、12秒游标对齐、允许新增已批准资产、移除的fixed_deadline规划必须在HTTP前拒绝。新增引用重复定位、SSE提前回调、候选替换/失败回滚/已提交锁定、固定结束裁剪及执行器验收。不调用API、音频或机器人，不代按Enter；未提交推送。验证结果见本次会话及/tmp/guidebot-low-latency-final-tests.log。
+
 # 2026-11-26 移除固定窗口LLM Prompt
 
 按用户确认删除GuideBot/gesture/prompt.md及catalog对应构建分支，fixed_deadline与无契约LLM请求明确拒绝。保留执行端deadline校验。导出仅stream/preplan，默认stream；prompt预览使用semantic_keyframes。旧run.py固定窗口真实规划明确停用（固定规划器离线历史验收保留），引导preplan_keyframes.py。历史minimal快照标记停用，不删除用户描述快照。48项相关测试通过；未调用云端或启动机器人。

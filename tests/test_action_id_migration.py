@@ -18,7 +18,7 @@ class ActionIdMigrationTests(unittest.TestCase):
         rows=json.loads((ROOT/'assets/motion/config/motion_catalog.json').read_text())['actions']
         for row in rows:
             self.assertRegex(row['name'],r'^[LRB]_[A-Z][A-Za-z0-9]*(?:_[A-Z][A-Za-z0-9]*)*$')
-        self.assertEqual(len(catalog.actions),24)
+        self.assertTrue(set(catalog.actions).issubset({row['name'] for row in rows}))
         self.assertFalse(set(self.manifest['mapping']) & set(catalog.definitions))
         self.assertIn('B_Neutral_Rest',catalog.actions)
         self.assertIn('B_Parallel_Drop',catalog.actions)

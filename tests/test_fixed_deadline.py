@@ -128,10 +128,6 @@ class FixedDeadlineTests(unittest.TestCase):
         payload = dict(make_input('r', '欢迎参观'), timing_contract='fixed_deadline',
                        playback_elapsed_s=2., playback_started=True)
         plans = []
-        stats = planner.plan(payload, plans.append)
-        self.assertEqual(stats['invalid_actions'], 1)
-        self.assertEqual([plan.action for plan in plans], ['B_Single_Emphasis'])
-        prompt = http.post.call_args.kwargs['json']['messages']
-        self.assertEqual(len(prompt), 2)  # No contradictory legacy few-shots.
-        self.assertIn('minimum_duration_s', prompt[0]['content'])
-        self.assertNotIn('recorded_core_s', prompt[0]['content'])
+        with self.assertRaisesRegex(ValueError, 'fixed_deadline planning has been removed'):
+            planner.plan(payload, plans.append)
+        http.post.assert_not_called()

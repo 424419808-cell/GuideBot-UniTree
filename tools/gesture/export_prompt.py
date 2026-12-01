@@ -24,6 +24,16 @@ def main():
             minimum_hold_s=phases(catalog.assets[name])[2],keyframe_count=catalog.assets[name]['frames'])
             for name in catalog.actions])
     if args.variant=='preplan':payload['planning_mode']='whole_text_preplan'
+    else:
+        payload['input_format']='compact_v1'
+        text=payload['text']
+        payload['eligible_quotes']=[dict(unit=u['unit_id'],text=u['text'],
+            occurrence=sum(text.startswith(u['text'],i) for i in range(u['text_offset']+1)),
+            context=text[u['text_offset']:u['text_offset']+12],alignment_known=False) for u in payload['units']]
+        payload['estimated_model_seconds']=1.5
+        payload['playback_started']=False
+        payload['playback_elapsed_s']=0.
+
     assembled=messages(catalog,payload)
     system=assembled[0]['content']
     actions=minimal_document(catalog)

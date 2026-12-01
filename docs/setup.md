@@ -168,3 +168,11 @@ sudo chmod 0644 /tmp/g1_arm_motion_library.lock
 成功会显示已取得锁，随后自动释放；该入口不初始化DDS、不连接机器人。
 如果提示another motion library controller is running，说明确有进程持锁，
 请正常结束对应运动会话后再检查，不通过删除文件绕过互斥。
+
+## 独立GPU时间戳环境（本机已配置）
+
+语音主环境不必整体换成GPU版PyTorch。正式动作时间戳默认在本账户`~/.conda/envs/GuideBot-timestamps-gpu`运行Python3.8/NVIDIA torch2.0.0+nv23.05/CUDA11.4。它使用已有模型，只接收文本与16k PCM，不加载密钥、麦克风、SDK或运动服务；主进程通过有界队列与JSON管道传输，保留输入合并、取消和播放独立性。
+
+当前环境由本机已验证的Jetson环境克隆至kwx账户，pip check通过。新机器需要匹配JetPack的NVIDIA PyTorch环境，不能用主环境requirements中的普通torch覆盖该GPU环境。克隆时若默认Anaconda渠道要求接受条款，可只使用原包所在的conda-forge渠道（--override-channels -c conda-forge），不需要代替用户接受其他渠道条款。
+
+使用原`conda activate GuideBot`及main.py命令即可；可设置GUIDEBOT_TIMESTAMP_PYTHON覆盖工作进程解释器。GUIDEBOT_TIMESTAMP_DEVICE=cpu可明确回退CPU；默认cuda:0不可用时明确报错。ready事件记录真实解释器与设备，CUDA预热在ready之前执行。GPU工作环境不含业务代码，模型仍位于用户共享deps目录。

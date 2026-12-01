@@ -5,19 +5,19 @@
   "category": "basic",
   "type": "pose",
   "label": "L中线停驻",
-  "description": "左肘屈曲约90°、左前臂停于腹部前方中轴线上，右臂自然下垂。",
+  "description": "左肘微曲、左前臂停于腹部前方中轴线上，右臂自然下垂。",
   "robot_model": "G1-7DOF",
   "source": "teach_with_name",
-  "version": 1,
-  "status": "draft",
+  "version": 4,
+  "status": "approved",
   "movement_context": "stationary",
   "scenes": [
     "basic"
   ],
   "notes": "",
   "sha256": "c041cbc7ab789bd9806a4faebff0ac691686ebdfb293c5b8436d82c93a75c387",
-  "verified_by": "",
-  "verified_at": "",
+  "verified_by": "kwx",
+  "verified_at": "2026-11-27T16:07:57+08:00",
   "joint_count": 14,
   "joint_names": [
     "left_shoulder_pitch",
@@ -83,5 +83,32 @@
   },
   "gesture_group": "prosody",
   "gesture_subcategory": "起止/姿态管理",
-  "recording_task_id": "15"
+  "recording_task_id": "15",
+  "timing_profile": {
+    "phase_weights": {
+      "transition": 1,
+      "core": 0,
+      "hold": 1
+    },
+    "minimum_total_ms": 901,
+    "frame_weights": []
+  },
+  "description_review": {
+    "pending": false,
+    "reviewed_sha256": "c041cbc7ab789bd9806a4faebff0ac691686ebdfb293c5b8436d82c93a75c387"
+  },
+  "preview_confirmation": {
+    "sha256": "c041cbc7ab789bd9806a4faebff0ac691686ebdfb293c5b8436d82c93a75c387",
+    "version": 4,
+    "timing_profile": {
+      "phase_weights": {
+        "transition": 1,
+        "core": 0,
+        "hold": 1
+      },
+      "minimum_total_ms": 901,
+      "frame_weights": []
+    },
+    "total_ms": 901
+  }
 }

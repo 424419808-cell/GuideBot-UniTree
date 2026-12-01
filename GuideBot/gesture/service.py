@@ -2,6 +2,7 @@
 from GuideBot.compat import CancellableThreadPoolExecutor as ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
+import statistics
 import os
 from pathlib import Path
 import queue
@@ -24,11 +25,14 @@ class PlanningReply:
     in_flight: bool = False
     submitted_version: int = -1
     submitted_at: float = 0.
+    validation_rejections: list = field(default_factory=list)
+    unproductive: int = 0
+    first_request_at: float = 0.
     cancelled: threading.Event = field(default_factory=threading.Event)
 
 
 
-def planning_anchors(reply, now, lead_s=2.):
+def planning_anchors(reply, now, lead_s=2., revisit_pending=False):
     """Only known future anchors; keep unscheduled middle text eligible."""
     elapsed = max(0., now-reply.playback_origin) if reply.playback_origin is not None else 0.
     # One second entry plus planning lead after playback starts. Before playback,
@@ -37,14 +41,35 @@ def planning_anchors(reply, now, lead_s=2.):
     covered = set()
     occupied = []
     for job in reply.jobs:
-        if job.status in {'waiting', 'scheduled', 'committed', 'completed'}:
+        if job.status in ({'committed', 'completed'} if revisit_pending else {'waiting', 'scheduled', 'committed', 'completed'}):
             covered.update(range(job.plan.start_unit, job.plan.arrival_unit+1))
             timing = getattr(job, 'timing', None)
             if isinstance(timing, dict):
                 occupied.append((timing['start_s'], timing['deadline_s']+1.))
+    if revisit_pending:
+        # Semantic planning can run ahead of acoustic alignment. Unknown targets
+        # remain tentative until the scheduler receives their actual timestamps.
+        return [i for i in range(len(reply.units)) if i not in covered
+                and (i not in reply.anchors or
+                     (reply.anchors[i]['start'] >= earliest and not any(
+                         start <= reply.anchors[i]['start'] < end for start,end in occupied)))]
     return [i for i, anchor in sorted(reply.anchors.items())
             if i < len(reply.units) and anchor['start'] >= earliest and i not in covered
             and not any(start <= anchor['start'] < end for start, end in occupied)]
+
+def repeated_quotes(text,units,eligible):
+    """Exact occurrence numbers for repeated phrases at still-eligible positions."""
+    refs=[];seen=set();boundaries={u['text_offset'] for u in units}|{len(text)}
+    for i in eligible:
+        offset=units[i]['text_offset']
+        for size in range(2,7):
+            phrase=text[offset:offset+size]
+            if len(phrase)!=size or offset+size not in boundaries or re.search(r'[，。！？；：、,.!?;:\s]',phrase):continue
+            matches=[p for p in range(len(text)) if text.startswith(phrase,p)]
+            if len(matches)<2 or (phrase,offset) in seen:continue
+            seen.add((phrase,offset));refs.append(dict(text=phrase,occurrence=matches.index(offset)+1,unit=i,text_offset=offset))
+    return refs
+
 
 class GestureService:
     def __init__(self, directory, on_event=None, *, catalog=None, planner=None, targets=(),
@@ -74,6 +99,7 @@ class GestureService:
         self.pool = self.thread = self.log = None
         self.request_id = 0
         self.requests = []
+        self.latency_samples=[]
         self.mode = 'listening'
         self.speaking_response = None
 
@@ -252,6 +278,11 @@ class GestureService:
                     state = self.replies.get(rid)
                     if state:
                         state.in_flight = False
+                        state.validation_rejections=(state.validation_rejections+list(value.get('invalid_reasons',[])))[-8:]
+                        state.unproductive=0 if value.get('valid_actions',0) else min(3,state.unproductive+1)
+                    latency=value.get('first_action_seconds') or value.get('total_seconds')
+                    if not value.get('error') and not value.get('cancelled') and isinstance(latency,(int,float)):
+                        self.latency_samples=(self.latency_samples+[latency])[-8:]
                     self._emit('gesture.planner_result', response_id=rid, **value)
                     if 'error' in value:
                         self.scheduler.discard_request(rid, value['request_id'])
@@ -265,6 +296,22 @@ class GestureService:
                 self._cancel(rid, 'service_stopped')
             self.stopping.set()
 
+    def planning_lead(self):
+        if not self.latency_samples:return 1.5
+        samples=sorted(self.latency_samples)
+        return min(4.,max(.6,samples[min(len(samples)-1,int(.8*len(samples)))]+.2))
+
+    def startup_planning(self, reply, state, now):
+        """Bound fast retries to startup; pending/far targets are not coverage."""
+        origin=reply.playback_origin if reply.playback_origin is not None else state.first_request_at
+        if origin and now-origin>=8.:
+            return False
+        elapsed=max(0.,now-reply.playback_origin) if reply.playback_origin is not None else 0.
+        return not any(j.status in {'committed','completed'} or
+                       (j.status=='scheduled' and isinstance(j.timing,dict)
+                        and j.timing['deadline_s']>elapsed
+                        and j.timing['start_s']<=elapsed+3.) for j in reply.jobs)
+
     def _plan_due(self):
         now = time.monotonic()
         # Two slots allow a newly interrupted turn to proceed while a cancelled
@@ -273,46 +320,93 @@ class GestureService:
         if len(self.requests) >= 2:
             return
         for rid, state in list(self.replies.items()):
-            if state.in_flight or not units_for(state.text):
+            if state.in_flight or not units_for(state.text) or (state.submitted_at and now-state.submitted_at<.8):
                 continue
             reply = self.scheduler.reply(rid)
             if reply is None:
                 continue
-            if state.text == state.submitted_text and state.complete == state.submitted_complete:
-                if reply.version <= state.submitted_version or now-state.submitted_at < 1.:
-                    continue
+            unchanged=state.text==state.submitted_text and state.complete==state.submitted_complete
+            startup=self.startup_planning(reply,state,now)
+            retry_interval=1.5 if startup else min(6.,1.5*2**min(state.unproductive,2))
+            if unchanged and now-state.submitted_at<retry_interval:
+                continue
             age = now - state.changed_at if state.changed_at else 0
             boundary = re.search(r'[，。！？；：,.!?;:]\s*$', state.text)
-            if not state.complete and not (age >= self.max_wait or (boundary and age >= self.debounce)):
+            if not unchanged and not state.complete and not (age >= self.max_wait or (boundary and age >= self.debounce)):
                 continue
             reply = self.scheduler.reply(rid)
             if reply is None:
+                continue
+            if sum(j.status in {'waiting','scheduled'} for j in reply.jobs)>=24:
                 continue
             existing = self.scheduler.planning_history(rid)
             # Text sent is not text planned: revisit newly aligned, unspoken units.
-            eligible = (list(range(len(reply.units))) if self.scheduler.immediate else planning_anchors(reply, now))
+            eligible = (list(range(len(reply.units))) if self.scheduler.immediate else planning_anchors(reply, now, lead_s=self.planning_lead(), revisit_pending=True))
+            elapsed=max(0.,now-reply.playback_origin) if reply.playback_origin is not None else 0.
+            horizon=elapsed+self.planning_lead()+.1
+            # Unknown word times are estimated conservatively for INPUT ranking,
+            # never used to dispatch a motion or passed off as measured anchors.
+            known=sorted(reply.anchors)
+            rate=6.
+            if len(known)>=4:
+                last=known[-1];first=known[max(0,len(known)-16)]
+                span=reply.anchors[last]['start']-reply.anchors[first]['start']
+                if span>.1:rate=min(10.,max(4.,(last-first)/span))
+            for i in (list(eligible) if not self.scheduler.immediate else []):
+                if i in reply.anchors:continue
+                estimate=(reply.anchors[known[-1]]['start']+(i-known[-1])/rate if known else i/rate)
+                if (known and i<known[-1]) or estimate<horizon+1.:
+                    eligible.remove(i)
             if not eligible:
                 continue
-            signature = (state.text, state.complete, tuple(eligible),
+            new_failures=sum(j.status=='skipped' for j in reply.jobs)+len(state.validation_rejections)
+            coverage=[j for j in reply.jobs if j.status=='scheduled' and isinstance(j.timing,dict) and j.timing['deadline_s']>elapsed]
+            nearby=coverage and min(j.timing['start_s'] for j in coverage)<=elapsed+6.
+            if (unchanged and len(coverage)>=2 and nearby
+                    and new_failures==getattr(state,'failure_count',0)):
+                continue
+            play_bucket=int(elapsed/(1.5 if startup else 3.)) if reply.playback_origin is not None else -1
+            signature = (state.text, state.complete, tuple(eligible), play_bucket, tuple(state.validation_rejections),
                          tuple((a['action'], a['status'], str(a.get('keyframes'))) for a in existing))
             if signature == getattr(state, 'eligibility_signature', None):
                 continue
             state.eligibility_signature = signature
+            state.failure_count=new_failures
             payload = make_input(rid, state.text, self.targets, existing,
                                  eligible, state.complete, self.interaction_context)
             payload['timing_contract'] = 'semantic_keyframes'
-            from .timing import phases
+            payload['input_format']='compact_v1'
+            payload['startup_planning']=startup
+            from .timing import phases, frame_positions
             payload['execution_timing'] = [dict(id=name, transition_s=1.,
                 minimum_core_s=phases(asset)[1], minimum_hold_s=phases(asset)[2],
                 keyframe_count=asset['frames'])
                 for name,asset in self.catalog.assets.items() if name in self.catalog.actions]
+            payload['eligible_quotes'] = [dict(unit=i, text=reply.units[i]['text'],
+                text_offset=reply.units[i]['text_offset'],
+                occurrence=sum(state.text.startswith(reply.units[i]['text'],pos) for pos in range(reply.units[i]['text_offset']+1)),
+                context=state.text[reply.units[i]['text_offset']:reply.units[i]['text_offset']+12],
+                alignment_known=i in reply.anchors) for i in eligible]
+            payload['eligible_repeated_quotes']=repeated_quotes(state.text,reply.units,eligible)
+            payload['estimated_model_seconds']=self.planning_lead()
+            payload['eligible_frame_choices']={str(i):{
+                name:[frame for frame,p in enumerate(frame_positions(asset))
+                    if reply.anchors[i]['start']-1.-p*phases(asset)[1] >= horizon]
+                for name,asset in self.catalog.assets.items() if name in self.catalog.actions}
+                for i in eligible if i in reply.anchors}
+            payload['recent_rejections']=[dict(action=j.plan.action,keyframes=j.plan.parameters.get('keyframes'),
+                reason=j.reason,resolved_timing=j.timing,minimum_phases=phases(self.catalog.assets[j.plan.action]))
+                for j in reply.jobs if j.status=='skipped'][-8:]
+            payload['recent_validation_rejections']=state.validation_rejections
+            payload['planning_feedback']='仅补未覆盖表达或提出更优候选；已有两条可行未来动作时无需重复。未知时间只作估计，执行必须等待真实锚点。'
             payload['alignment_anchors'] = list(reply.anchors.values())
             payload['playback_elapsed_s'] = (max(0., now-reply.playback_origin)
                                              if reply.playback_origin is not None else 0.)
             payload['playback_started'] = reply.playback_origin is not None
-            payload['suggested_planning_lead_s'] = 2.
+            payload['suggested_planning_lead_s'] = self.planning_lead()
             state.submitted_version = reply.version
             state.submitted_at = now
+            if not state.first_request_at:state.first_request_at=now
             state.in_flight = True
             state.submitted_text, state.submitted_complete = state.text, state.complete
             state.changed_at = 0
@@ -333,7 +427,9 @@ class GestureService:
             save('input.json', dict(response_id=rid, request_id=request_id, text=text, payload=payload))
             returned=[]
             def trace(kind, value):
-                if kind == 'messages':save('messages.json', value)
+                if kind == 'messages':
+                    save('messages.json', value)
+                    save('model-input.json', json.loads(value[1]['content']))
                 elif kind == 'content':
                     with (directory/'raw-response.txt').open('a', encoding='utf-8') as output:output.write(value)
             planner=self.planner

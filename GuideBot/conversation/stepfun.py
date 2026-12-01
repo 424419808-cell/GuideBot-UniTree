@@ -76,7 +76,7 @@ class RealtimeSession:
         self.speaker = StreamingSpeaker(self.stopping, self.fail, chunk_ms, gain,
                                         self._playback_event,
                                         self._speaker_reference if diagnose_audio or aec else None,
-                                        startup_buffer_s=float(os.environ.get('GUIDEBOT_GESTURE_STARTUP_BUFFER_S', '3')) if gestures else 0.)
+                                        startup_buffer_s=float(os.environ.get('GUIDEBOT_GESTURE_STARTUP_BUFFER_S', '0')) if gestures else 0.)
         self.active, self.discarded = set(), set()
         self.workers = []
         self.errors = []
@@ -105,7 +105,7 @@ class RealtimeSession:
         options = backend_options = None
         if gestures:
             sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-        if gesture_alignment:
+        if timestamps or gesture_alignment:
             from GuideBot.gesture.timing import ALIGNMENT_OPTIONS, BACKEND_OPTIONS
             options, backend_options = dict(ALIGNMENT_OPTIONS), dict(BACKEND_OPTIONS)
         self.timestamps = (StreamingTimestamps(directory, self._alignment_event,

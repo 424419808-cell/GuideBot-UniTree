@@ -8,7 +8,7 @@
   "description": "双肩pitch由前伸约45°收至约10°、双肘由伸直屈至约60°，双臂由前指位收回至胸前折叠位。描摹“收回/内敛”状态。",
   "robot_model": "G1-7DOF",
   "source": "teach_with_name",
-  "version": 1,
+  "version": 2,
   "status": "draft",
   "movement_context": "stationary",
   "scenes": [
@@ -84,5 +84,9 @@
   },
   "gesture_group": "semantic",
   "gesture_subcategory": "描摹",
-  "recording_task_id": "22"
+  "recording_task_id": "22",
+  "description_review": {
+    "pending": false,
+    "reviewed_sha256": "f165c2ade789aaaeaac6e2c5e3b7a2ad5a31c77b18a4bf834dd539a5704da352"
+  }
 }

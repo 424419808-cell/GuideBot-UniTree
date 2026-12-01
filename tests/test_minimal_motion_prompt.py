@@ -26,7 +26,7 @@ class MinimalPromptTests(unittest.TestCase):
         rows={row['id']:row for row in document['actions']}
         self.assertNotIn('欢迎',rows['B_Open_Hold']['description'])
         self.assertIn('双肘弯曲',rows['B_Neutral_Rest']['description'])
-        self.assertNotIn('L_Center_Rest',rows)
+        self.assertEqual('L_Center_Rest' in rows, 'L_Center_Rest' in self.catalog.actions)
 
     def test_no_old_semantic_rules_or_few_shots_in_default(self):
         with patch.dict('os.environ',{'GUIDEBOT_GESTURE_PROMPT':'minimal'}):

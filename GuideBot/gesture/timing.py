@@ -1,9 +1,10 @@
 """Speech timing policy. No geometry or kinematic duration estimates."""
 import math
+import os
 
-# Bound online inference work; offline narration still uses full-audio alignment.
-ALIGNMENT_OPTIONS = dict(window=12., step=.5, tail=.1, resync_every=0., final_repair=False, cursor_from_starts=True)
-BACKEND_OPTIONS = dict(threads=1, reuse_predictor=True, quantized=False, count_offset=-1)
+# Hybrid online windows; offline narration still uses full-audio alignment.
+ALIGNMENT_OPTIONS = dict(window=120., step=.5, tail=.1, resync_every=0., final_repair=False, cursor_from_starts=True, punctuation_window=True)
+BACKEND_OPTIONS = dict(threads=1, reuse_predictor=True, quantized=False, count_offset=-1, device=os.environ.get('GUIDEBOT_TIMESTAMP_DEVICE', 'cuda:0'))
 
 TRANSITION_S = 1.0
 DEADLINE_GUARD_S = .1  # Includes the native 50 ms deadline check; not motion time.
@@ -27,9 +28,7 @@ def phases(asset):
     return TRANSITION_S, math.ceil(core*1000)/1000, math.ceil(hold*1000)/1000
 
 
-def compile_intent(asset, keyframes, anchors, hold_s=0.):
-    """Fit one uniform core scale to speech keyframes, never below approval."""
-    entry, minimum, saved_hold = phases(asset)
+def frame_positions(asset):
     points = asset['points']
     times = asset['metadata'].get('keyframe_times_ms')
     if not times:
@@ -44,6 +43,13 @@ def compile_intent(asset, keyframes, anchors, hold_s=0.):
             positions.append(positions[-1]+weight/sum(weights))
     else:
         positions = [(t-first)/(last-first) if last > first else 0. for t in times]
+    return positions
+
+
+def compile_intent(asset, keyframes, anchors, hold_s=0.):
+    """Fit one uniform core scale to speech keyframes, never below approval."""
+    entry, minimum, saved_hold = phases(asset)
+    positions = frame_positions(asset)
     fractions = [positions[row['frame']] for row in keyframes]
     targets = [anchors[row['unit']]['start'] for row in keyframes]
     core = minimum
@@ -66,3 +72,21 @@ def compile_intent(asset, keyframes, anchors, hold_s=0.):
     return dict(start_s=start, arrival_s=arrival, end_s=end,
                 transition_s=entry, core_s=core, hold_s=hold,
                 deadline_s=end+DEADLINE_GUARD_S)
+
+
+def fit_remaining_window(asset, timing, earliest_start_s):
+    """Catch up inside the original end; never truncate frames or approval floors."""
+    if earliest_start_s <= timing['start_s']:
+        return dict(timing)
+    entry, minimum_core, minimum_hold = phases(asset)
+    available = timing['end_s'] - earliest_start_s - entry
+    if available + 1e-9 < minimum_core + minimum_hold:
+        raise ValueError('semantic_remaining_window_too_short')
+    # Spend surplus on motion before optional endpoint holding.
+    core = min(timing['core_s'], max(minimum_core, available-minimum_hold))
+    hold = min(timing['hold_s'], max(minimum_hold, available-core))
+    result = dict(timing)
+    result.update(start_s=earliest_start_s, arrival_s=earliest_start_s+entry,
+                  core_s=core, hold_s=hold, original_start_s=timing['start_s'],
+                  original_end_s=timing['end_s'], compressed=True)
+    return result

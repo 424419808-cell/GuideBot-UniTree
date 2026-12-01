@@ -4,7 +4,7 @@ import unittest
 
 from GuideBot.gesture.catalog import Catalog, messages, make_input
 from GuideBot.gesture.scheduler import Scheduler
-from GuideBot.gesture.timing import compile_intent, phases
+from GuideBot.gesture.timing import compile_intent, phases, fit_remaining_window
 from GuideBot.runtime.workers.motion_executor import MotionExecutor
 
 
@@ -26,6 +26,17 @@ class StreamKeyframeTests(unittest.TestCase):
         anchors[1]['start'] = 3.01
         with self.assertRaisesRegex(ValueError,'too_close'):
             compile_intent(self.asset,keys,anchors)
+
+    def test_late_fit_preserves_end_and_approval_floors(self):
+        keys = [dict(frame=0,unit=0),dict(frame=self.asset['frames']-1,unit=1)]
+        timing = compile_intent(self.asset, keys, {0:dict(start=3.),1:dict(start=5.)}, .5)
+        result = fit_remaining_window(self.asset, timing, timing['start_s']+.2)
+        self.assertEqual(result['end_s'], timing['end_s'])
+        self.assertEqual(result['deadline_s'], timing['deadline_s'])
+        self.assertAlmostEqual(result['start_s']+1+result['core_s']+result['hold_s'], timing['end_s'])
+        self.assertGreaterEqual(result['core_s'], phases(self.asset)[1])
+        with self.assertRaisesRegex(ValueError, 'remaining_window_too_short'):
+            fit_remaining_window(self.asset, timing, timing['end_s']-.5)
 
     def test_native_frame_weight_ratios_define_internal_anchors(self):
         asset = dict(metadata=dict(timing_profile=dict(minimum_total_ms=1000,
@@ -68,7 +79,7 @@ class StreamKeyframeTests(unittest.TestCase):
         self.assertEqual(payload['序列']['steps'][0]['transition_ms'],1000)
         self.assertTrue(payload['序列']['preserve_transition'])
         self.assertFalse(any(e['kind']=='gesture.reset' for e in events))
-        self.assertEqual(scheduler.replies['r'].jobs[1].status,'skipped')
+        self.assertEqual(scheduler.replies['r'].jobs[1].status,'waiting')
 
     def test_prompt_and_validation_require_semantic_intents(self):
         payload = dict(make_input('r','你好'),timing_contract='semantic_keyframes')
