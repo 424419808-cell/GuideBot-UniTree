@@ -722,7 +722,11 @@ class M260CSession(ServiceRealtimeSession):
     def _question_cancelled(self):
         return False
 
+    def _make_wait_prompt(self):
+        return None
+
     async def _turns(self, ws, state):
+        wait_prompt = self._make_wait_prompt() if state == 'listen' else None
         rid = None
         heard_audio = heard_text = uploaded = False
         awaiting_reply = False
@@ -780,6 +784,8 @@ class M260CSession(ServiceRealtimeSession):
                         raise
                     receiver = asyncio.create_task(ws.recv())
                     kind = event['type']
+                    if wait_prompt is not None:
+                        wait_prompt.observe(event, self.loop.time())
                     if kind == 'response.function_call_arguments.done' and state in {'listen', 'reply'}:
                         await self._handle_tool_calls(ws, event.get('items', []))
                         if event.get('pending_search'):
@@ -936,6 +942,8 @@ class M260CSession(ServiceRealtimeSession):
                             raise ReopenAudioDialogue('no_reply')
                         return 'wake' if self.idle_after_reply else 'listen'
 
+                if wait_prompt is not None and state in {'listen', 'reply'}:
+                    wait_prompt.tick(self.loop.time())
                 if playback_start_deadline is not None:
                     if rid in getattr(self, 'playback_starts', {}):
                         playback_start_deadline = None
@@ -1028,6 +1036,8 @@ class M260CSession(ServiceRealtimeSession):
                             and self._task_wake(state)):
                         return 'wake'
                     await self._send_event(ws, 'input_audio_buffer.append', audio=base64.b64encode(pcm).decode('ascii'))
+                    if wait_prompt is not None:
+                        wait_prompt.accept_audio(pcm, self.loop.time())
                     self.stats['uploaded_bytes'] += len(pcm)
                     if getattr(self, 'audio_diagnostic', None) is not None:
                         self.audio_diagnostic.write('microphone-uploaded', pcm, time.monotonic(),
@@ -1100,6 +1110,8 @@ class M260CSession(ServiceRealtimeSession):
                         await self._send_event(ws, 'response.cancel')
                         return 'listen'
         finally:
+            if wait_prompt is not None:
+                wait_prompt.close()
             self._set_audio_mode('off')
             receiver.cancel()
             await asyncio.gather(receiver, return_exceptions=True)

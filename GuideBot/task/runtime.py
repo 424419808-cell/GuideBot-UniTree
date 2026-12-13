@@ -118,6 +118,8 @@ class TaskConversation:
         tools = json.loads((profile / 'skills.json').read_text())['tools']
         prepared['web_search'] = 'search' in tools and prepared.get('web_search', False)
         prepared['enable_search'] = 'search' in tools and prepared.get('enable_search', False)
+        if task == 'consultant' and provider == 'qwen':
+            prepared['consultant_wait_prompt'] = True
         if 'search' not in tools:
             prepared['search'] = {}
         return options, prepared

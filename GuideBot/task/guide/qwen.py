@@ -12,6 +12,10 @@ class QwenTourSession(TourQuestionSession, QwenM260CSession):
 
     background_qwen = True
 
+    def _make_wait_prompt(self):
+        from GuideBot.conversation.providers.qwen.wait_prompt import ConsultantWaitPrompt
+        return ConsultantWaitPrompt(self.speaker, self.report)
+
     async def _dialogue(self):
         if not self.background_qwen:
             return await super()._dialogue()
