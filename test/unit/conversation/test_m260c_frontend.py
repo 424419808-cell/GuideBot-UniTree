@@ -169,3 +169,33 @@ class PlaybackFenceTests(unittest.TestCase):
         speaker.mark_drained('response')
         self.assertIsNone(speaker.processing_token())
         self.assertTrue(speaker.is_playing())
+
+
+class DuplexFrontendTests(unittest.TestCase):
+    def test_duplex_processes_playback_and_fences_reference_generations(self):
+        echo = Mock()
+        echo.stats = {}
+        pcm = bytes(640)
+        echo.process.return_value = pcm
+        f = Frontend(dict(denoise_model='unused'), tour=False, wake=None,
+                     denoiser=Denoiser(), echo=echo, duplex_aec=True)
+        self.addCleanup(f.close)
+        f.set_mode('duplex')
+        idle, = f.process(pcm, 1)
+        echo.process.assert_not_called()
+
+        for generation in (1, 2):
+            token = (generation, 'reply')
+            f.add_reference(pcm, generation + 1, code=0, generation=generation, response_id='reply')
+            f.add_reference(pcm, generation + 1.01, code=0, generation=generation, response_id='reply')
+            frame, = f.process(pcm, generation + 1.02, token)
+            self.assertEqual(len(frame), 640)
+            self.assertTrue(f.current(frame, token))
+            self.assertFalse(f.current(idle, token))
+            f.stop_playback(generation + 1.03)
+            idle, = f.process(pcm, generation + 1.04)
+            self.assertFalse(f.current(frame, None))
+        self.assertEqual(echo.reset_stage.call_count, 2)
+        self.assertEqual(echo.process.call_count, 2)
+        self.assertEqual(echo.add_reference.call_count, 4)
+        self.assertEqual(echo.stop_reference.call_count, 2)

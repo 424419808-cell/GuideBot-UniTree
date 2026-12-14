@@ -1,0 +1,12 @@
+{
+  "provider": "qwen",
+  "turn_mode": "smart_turn_v2",
+  "enable_search": true,
+  "speech_rate": 1.0,
+  "duplex_aec": true,
+  "direct_voice_interrupt": false,
+  "wake_word_required": true,
+  "continuous_microphone": true,
+  "wait_prompt_enabled": false,
+  "narration": "narration.txt"
+}

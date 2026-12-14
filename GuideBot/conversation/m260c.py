@@ -34,7 +34,7 @@ class CloudResponseIdleTimeout(RuntimeError):
 
 
 
-def audio_settings():
+def audio_settings(*, wake_enabled=True):
     values = json.loads((CONFIG/'audio.json').read_text(encoding='utf-8'))
     if type(values.get('aec_threads')) is not int or not 1 <= values['aec_threads'] <= 32:
         raise ValueError('aec_threads must be an integer in 1..32')
@@ -43,13 +43,17 @@ def audio_settings():
     deps = Path.home()/'.local/share/guidebot/deps'
     values['asr_model'] = os.getenv('GUIDEBOT_DOUBAO_ASR_MODEL', str(deps/'SeACo'))
     values['denoise_model'] = os.getenv('GUIDEBOT_DOUBAO_DENOISE_MODEL', str(deps/'DPDFNet/dpdfnet2_48khz_hr.onnx'))
-    labels = (CONFIG/'wake_words.txt').read_text(encoding='utf-8-sig').splitlines()
-    values['wake_words'] = [line.strip() for line in labels if line.strip() and not line.lstrip().startswith('#')]
-    if not values['wake_words'] or any('@' in word for word in values['wake_words']):
-        raise ValueError('wake_words.txt must contain ASR text keywords, not KWS phonemes')
+    if wake_enabled:
+        labels = (CONFIG/'wake_words.txt').read_text(encoding='utf-8-sig').splitlines()
+        values['wake_words'] = [line.strip() for line in labels if line.strip() and not line.lstrip().startswith('#')]
+        if not values['wake_words'] or any('@' in word for word in values['wake_words']):
+            raise ValueError('wake_words.txt must contain ASR text keywords, not KWS phonemes')
     values['serial'] = os.getenv('GUIDEBOT_M260C_SERIAL')
     values['data_serial'] = os.getenv('GUIDEBOT_M260C_DATA_SERIAL')
-    for path in [Path(values['asr_model'])/'model.pt', Path(values['denoise_model'])]:
+    models = [Path(values['denoise_model'])]
+    if wake_enabled:
+        models.insert(0, Path(values['asr_model'])/'model.pt')
+    for path in models:
         if not path.is_file():
             raise ValueError('Voice frontend resource missing: ' + str(path))
     return values
@@ -97,9 +101,10 @@ class M260CSession(ServiceRealtimeSession):
     startup_timeout_s = 75
     tcp_maxseg = 1200
 
-    def __init__(self, *args, provider_options, force_submit=False, **kwargs):
+    def __init__(self, *args, provider_options, force_submit=False, wake_enabled=True, **kwargs):
         self.provider_options = provider_options
         self.force_submit = force_submit
+        self.duplex_aec = provider_options.get('duplex_aec', False)
         self.endpoint = None
         if force_submit:
             from GuideBot.conversation.processing.endpoint import SpeechEndpoint
@@ -115,15 +120,21 @@ class M260CSession(ServiceRealtimeSession):
         if getattr(self, 'interrupt_wake_words', None):
             self.audio_options = dict(self.audio_options, wake_words=list(self.interrupt_wake_words))
         # Torch must load before the other native frontend libraries on Jetson.
-        self.wake = self.resident_audio.wake(self.audio_options) if self.resident_audio is not None else WakeWord(self.audio_options)
+        self.wake = None
+        if wake_enabled:
+            self.wake = (self.resident_audio.wake(self.audio_options) if self.resident_audio is not None
+                         else WakeWord(self.audio_options))
         try:
             super().__init__(*args, **kwargs)
         except BaseException:
-            self.wake.close()
+            if self.wake is not None:
+                self.wake.close()
             raise
         self.provider_options = provider_options
         if self.resident_audio is not None:self.speaker.client_factory=self.resident_audio.speaker_client
         self.speaker.on_reference = self._speaker_reference
+        if self.duplex_aec:
+            self.speaker.processing_tail_s = .2
         if self.gesture_enabled:
             self.speaker.initial_delay_s = provider_options['lead_ms']/1000
         self.dialog_id = None
@@ -232,9 +243,11 @@ class M260CSession(ServiceRealtimeSession):
     def _start_audio(self, upload=None):
         from GuideBot.conversation.processing.frontend import Frontend
         if self.frontend is None:
-            self.wake.detector.trace = self._audio_trace
+            if self.wake is not None:
+                self.wake.detector.trace = self._audio_trace
             extra=self.resident_audio.frontend(self.audio_options,self.idle_after_reply) if self.resident_audio is not None else {}
             self.frontend = Frontend(self.audio_options, tour=self.idle_after_reply,
+                                     duplex_aec=getattr(self, 'duplex_aec', False),
                                      wake=self.wake, trace=self._audio_trace,
                                      record=self._record_frontend,**extra)
             if self.frontend.echo is not None:self.frontend.echo.on_event=self._audio_trace
@@ -254,7 +267,8 @@ class M260CSession(ServiceRealtimeSession):
         return self.idle_after_reply
 
     def _speaker_reference(self, pcm, started_at, **details):
-        if self.frontend is not None and self._is_narration_audio(details.get('response_id')):
+        if self.frontend is not None and (getattr(self, 'duplex_aec', False)
+                                         or self._is_narration_audio(details.get('response_id'))):
             self.frontend.add_reference(pcm, started_at, **details)
         return super()._speaker_reference(pcm, started_at, **details)
 
@@ -265,10 +279,14 @@ class M260CSession(ServiceRealtimeSession):
             # Arrival dispatch changes the tour state before narration starts.
             # Restore wake detection here, after navigation's off mode.
             self._set_audio_mode('tour_playback')
-        if kind == 'playback.stopped' and frontend is not None:
+        if frontend is not None and (kind == 'playback.stopped' or
+                (kind == 'playback.drained_estimated' and getattr(self, 'duplex_aec', False))):
             # Trim only after the SDK stop RPC actually completed, not when
             # the controller merely requested an interruption.
-            frontend.stop_playback(time.monotonic())
+            stopped_at = time.monotonic()
+            if kind == 'playback.drained_estimated':
+                stopped_at += self.speaker.processing_tail_s
+            frontend.stop_playback(stopped_at)
         return super()._playback_event(kind, **details)
 
     def _capture(self):
@@ -408,7 +426,8 @@ class M260CSession(ServiceRealtimeSession):
         if context is not None and context != (self.frontend.snapshot(), token):
             self.stats['capture_stale_packets'] = self.stats.get('capture_stale_packets', 0)+1
             return
-        narration_token = token if token and self._is_narration_audio(token[1]) else None
+        narration_token = token if token and (getattr(self, 'duplex_aec', False)
+                                            or self._is_narration_audio(token[1])) else None
         frames = self.frontend.process(pcm, received_at, narration_token, gap_samples=missing_samples)
         measured('frontend')
         for frame in frames:
@@ -444,11 +463,13 @@ class M260CSession(ServiceRealtimeSession):
             frontend = getattr(self, 'frontend', None)
             if frontend is not None:
                 frontend.close()
-            else:
+            elif self.wake is not None:
                 self.wake.close()
+        duplex = getattr(self, 'duplex_aec', False)
         result.update(model='seeduplex-1.2.6.1', cloud_rate=16000,
                       microphone_backend='m260c', frontend=(frontend.stats if frontend else None),
-                      aec=self.idle_after_reply, aec_scope='tour_interrupt_playback_only',
+                      aec=self.idle_after_reply or duplex,
+                      aec_scope='duplex' if duplex else 'tour_interrupt_playback_only',
                       aec_stats=frontend.stats.get('aec') if frontend else None,
                       agc2_enabled=self.audio_options.get("listen_agc", False),
                       agc2_stats=frontend.stats.get('agc') if frontend else None)

@@ -82,6 +82,7 @@ class StreamingSpeaker:
         self.chunk_bytes = RATE * 2 * chunk_ms // 1000
         self.gain = gain
         self.initial_delay_s = 0.0
+        self.processing_tail_s = 0.0
         self.condition = threading.Condition()
         self.pending = deque()
         self.responses = {}
@@ -114,7 +115,7 @@ class StreamingSpeaker:
 
     def mark_drained(self, response_id):
         with self.condition:
-            if self._processing_stream_id in (None, response_id):
+            if not self.processing_tail_s and self._processing_stream_id in (None, response_id):
                 # AEC ends at the estimated drain. Keep the existing is_playing
                 # tail allowance used by cloud-listening/tour state transitions.
                 self._processing_active = False
